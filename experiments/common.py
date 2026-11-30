@@ -27,6 +27,18 @@ def _load_bundle_for_checkpoint(cfg, checkpoint):
     """Load a path-disjoint bundle with the exact training normalizer from the checkpoint."""
     from data import sfanc
 
+    input_mode = cfg["features"].get("input_mode", "log_spectrum")
+    if input_mode == "waveform_conv":
+        # Waveform-convolution frontends operate on raw audio and therefore
+        # have no train-split spectrum mean/std to restore.
+        bundle = sfanc.load_training_bundle(cfg, normalizer_override=None)
+        if bundle.get("normalizer") is not None:
+            raise ValueError("waveform_conv cross-path evaluation must not use feature normalization.")
+        bundle["normalizer_source"] = "not required for waveform_conv"
+        return bundle
+    if input_mode != "log_spectrum":
+        raise ValueError(f"Unsupported cross-path feature input mode: {input_mode!r}.")
+
     normalizer_source = "checkpoint training split"
     normalizer = checkpoint.get("feature_normalizer")
     if normalizer is None:

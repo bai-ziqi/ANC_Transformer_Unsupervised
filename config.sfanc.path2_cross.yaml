@@ -1,4 +1,4 @@
-# Step 3: frozen-model cross-path test on path_2. Never train with this file.
+# Step 3: frozen waveconv128 cross-path test on path_2. Never train with this file.
 seed: 2026
 sample_rate: 16000
 primary_length: 512
@@ -8,7 +8,7 @@ data_root: /home/zqbai/Dataset/Synthesized_Dataset
 manifest_file: results/sfanc_path2_generalization/path2_test_manifest.json
 bank_file: wiener/sfanc_path2_priors.pt
 output_dir: results/sfanc_path2_generalization
-checkpoint_file: checkpoints/sfanc_path1_residual_spectrum_best.pt
+checkpoint_file: checkpoints/sfanc_path1_residual_waveconv128_best.pt
 
 sfanc:
   split_dirs:
@@ -49,7 +49,13 @@ prior:
 
 features:
   observation_seconds: 1.0
-  input_mode: log_spectrum
+  input_mode: waveform_conv
+  conv_kernel_size: 80
+  conv_stride: 4
+  conv_causal: true
+  conv_padding: 38
+  conv_pool_kernel_size: 4
+  conv_pool_stride: 4
   n_fft: 512
   hop_length: 128
   frequency_bins: 129
@@ -69,17 +75,21 @@ model:
   filter_scale_mode: unit
   prior_tokens: 32
   rope_base: 10000.0
-  d_model: 64
+  d_model: 128
   nhead: 4
   encoder_layers: 2
   decoder_layers: 2
-  dim_feedforward: 128
+  dim_feedforward: 512
   dropout: 0.1
+  pooling_mode: multi_query_attention
+  pool_queries: 4
+  filter_head_hidden: 512
+  return_pool_weights: false
 
 training:
   epochs: 40
-  batch_size: 16
-  learning_rate: 0.0001
+  batch_size: 128
+  learning_rate: 0.0005
   weight_decay: 0.0001
   gradient_clip: 1.0
   forgetting_factor: 0.999
@@ -92,7 +102,7 @@ metrics:
   hop_length: 512
 
 cross_path:
-  checkpoint_file: checkpoints/sfanc_path1_residual_spectrum_best.pt
+  checkpoint_file: checkpoints/sfanc_path1_residual_waveconv128_best.pt
   required_checkpoint_format: 6
   model_weight_policy: strict_state_dict
   allow_bank_change: true

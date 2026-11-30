@@ -288,3 +288,57 @@ def test_cross_path_loads_legacy_checkpoint_with_new_bank(sfanc_config, tmp_path
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value.cpu(), expected_state[name].cpu(), rtol=0, atol=0)
     assert loaded["bank_sha256"] != bundle["evaluation_metadata"]["evaluation_bank_sha256"]
+
+
+def test_waveform_conv_cross_path_does_not_require_normalizer(sfanc_config, tmp_path):
+    waveform_cfg = copy.deepcopy(sfanc_config)
+    waveform_cfg["features"].update({
+        "input_mode": "waveform_conv",
+        "conv_kernel_size": 80,
+        "conv_stride": 4,
+        "conv_causal": True,
+        "conv_padding": 38,
+        "conv_pool_kernel_size": 4,
+        "conv_pool_stride": 4,
+    })
+    inspect_sfanc(waveform_cfg)
+    build_priors(waveform_cfg)
+    checkpoint = train(waveform_cfg)
+    assert checkpoint["feature_normalizer"] is None
+
+    primary_file = tmp_path / "Primary_path_2.mat"
+    secondary_file = tmp_path / "Secondary_path_2.mat"
+    savemat(primary_file, {"P": np.r_[0.7, np.zeros(511)][:, None], "fs": 16000})
+    savemat(secondary_file, {"S": np.r_[0.6, np.zeros(255)][None], "Fs": 16000})
+
+    cross_cfg = copy.deepcopy(waveform_cfg)
+    cross_cfg["environments"] = [{
+        "id": "path_2", "primary_file": str(primary_file),
+        "secondary_file": str(secondary_file), "primary_key": None,
+        "secondary_key": None, "sample_rate": 16000,
+    }]
+    cross_cfg["protocol"] = {
+        "mode": "sfanc", "evaluation_only": True,
+        "train_environments": [], "validation_environments": [],
+        "test_environments": ["path_2"],
+    }
+    cross_cfg["manifest_file"] = str(tmp_path / "path2_waveform_manifest.json")
+    cross_cfg["bank_file"] = str(tmp_path / "path2_waveform_priors.pt")
+    cross_cfg["sfanc"]["expected_counts"] = {"test": 1}
+    cross_cfg["cross_path"] = {
+        "checkpoint_file": str(waveform_cfg["checkpoint_file"]),
+        "required_checkpoint_format": 6,
+        "model_weight_policy": "strict_state_dict",
+        "allow_bank_change": True,
+    }
+    cross_cfg["cross_path_checkpoint"] = str(waveform_cfg["checkpoint_file"])
+    inspect_sfanc(cross_cfg)
+    build_priors(cross_cfg)
+
+    model, bundle, loaded = load_model(cross_cfg, allow_cross_path=True)
+    assert bundle["normalizer"] is None
+    assert bundle["normalizer_source"] == "not required for waveform_conv"
+    assert bundle["evaluation_metadata"]["normalizer_source"] == "not required for waveform_conv"
+    assert not model.training
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value.cpu(), loaded["model_state"][name].cpu(), rtol=0, atol=0)
