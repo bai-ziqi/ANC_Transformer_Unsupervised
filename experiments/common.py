@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from collections import defaultdict
 from numbers import Real
 from pathlib import Path
@@ -20,6 +21,37 @@ from utils import device_for, dump_json, load_torch, sha256
 # 加载并校验数据清单、声学路径和环境先验，供训练与离线评估共用。
 def verified_bundle(cfg):
     return load_training_bundle(cfg)
+
+
+def _load_bundle_for_checkpoint(cfg, checkpoint):
+    """Load a path-disjoint bundle with the exact training normalizer from the checkpoint."""
+    from data import sfanc
+
+    normalizer_source = "checkpoint training split"
+    normalizer = checkpoint.get("feature_normalizer")
+    if normalizer is None:
+        normalizer = checkpoint.get("normalizer")
+    if normalizer is None:
+        saved_manifest = checkpoint.get("config", {}).get("manifest_file")
+        if saved_manifest and Path(saved_manifest).is_file():
+            with Path(saved_manifest).open(encoding="utf-8") as handle:
+                manifest = json.load(handle)
+            saved_manifest_protocol = manifest.get("protocol", {})
+            normalizer = sfanc.fit_sfanc_normalizer(
+                cfg, manifest, ignore_missing_splits=bool(saved_manifest_protocol.get("evaluation_only"))
+            )
+            normalizer_source = f"recomputed from checkpoint manifest {saved_manifest}"
+        else:
+            raise ValueError(
+                "Cross-path evaluation requires the checkpoint's training feature normalizer "
+                "or its original training manifest; this checkpoint cannot safely evaluate "
+                "a path-disjoint manifest."
+            )
+    if not isinstance(normalizer, dict) or normalizer.get("source_split") != "train":
+        raise ValueError("Cross-path evaluation requires the checkpoint's training feature normalizer.")
+    bundle = sfanc.load_training_bundle(cfg, normalizer_override=normalizer)
+    bundle["normalizer_source"] = normalizer_source
+    return bundle
 
 
 # 将物理仿真的输入放到同一设备，读取该批次共同的评分起点（整帧训练时为 0）。
@@ -91,21 +123,105 @@ def loader_for(cfg, bundle, split, shuffle=False):
 
 
 # 恢复残差训练的模型，核对环境先验、模型结构和评分参数后切换至推理模式。
-def load_model(cfg, checkpoint_file=None):
-    bundle = verified_bundle(cfg)
-    checkpoint = load_torch(checkpoint_file or cfg["checkpoint_file"])
+def _cross_path_metadata(cfg, bundle, checkpoint) -> dict:
+    saved_protocol = checkpoint["config"].get("protocol", {})
+    if not isinstance(saved_protocol, dict):
+        raise ValueError("Checkpoint does not contain a readable training protocol.")
+    train_environments = set(saved_protocol.get("train_environments", []))
+    validation_environments = set(saved_protocol.get("validation_environments", []))
+    test_environments = set(cfg["protocol"].get("test_environments", []))
+    bank_environments = set(bundle["environment_ids"])
+    if not train_environments:
+        raise ValueError("Checkpoint training protocol has no training environments.")
+    if not test_environments:
+        raise ValueError("Cross-path evaluation requires test environments.")
+    if not cfg["protocol"].get("evaluation_only"):
+        raise ValueError("Cross-path evaluation requires protocol.evaluation_only=true.")
+    checkpoint_environments = train_environments | validation_environments
+    overlap = checkpoint_environments & test_environments
+    if overlap:
+        raise ValueError(
+            "Cross-path test environments overlap checkpoint train/validation environments: "
+            f"{sorted(overlap)}."
+        )
+    missing = test_environments - bank_environments
+    if missing:
+        raise ValueError(f"Prior bank does not contain cross-path test environments: {sorted(missing)}.")
+    return {
+        "mode": "frozen_cross_path",
+        "checkpoint_training_environments": sorted(train_environments),
+        "checkpoint_validation_environments": sorted(validation_environments),
+        "evaluation_environments": sorted(test_environments),
+        "checkpoint_bank_sha256": checkpoint["bank_sha256"],
+        "evaluation_bank_sha256": sha256(cfg["bank_file"]),
+        "weights_frozen": True,
+        "normalizer_source": "checkpoint training split",
+    }
+
+
+def load_model(cfg, checkpoint_file=None, *, allow_cross_path=False):
+    cross_path_cfg = cfg.get("cross_path", {})
+    if allow_cross_path and cross_path_cfg and cross_path_cfg.get("allow_bank_change") is not True:
+        raise ValueError("Cross-path configuration must explicitly allow a bank change.")
+    cross_checkpoint = cfg.get("cross_path_checkpoint") if allow_cross_path else None
+    checkpoint = load_torch(checkpoint_file or cross_checkpoint or cfg["checkpoint_file"])
     if checkpoint.get("format_version") != 6:
         raise ValueError("Expected a format-6 checkpoint trained with the weighted ANC residual objective.")
-    if checkpoint["bank_sha256"] != sha256(cfg["bank_file"]):
-        raise ValueError("Checkpoint belongs to a different bank. Retrain using this bank.")
+    bundle = _load_bundle_for_checkpoint(cfg, checkpoint) if allow_cross_path else verified_bundle(cfg)
     saved = checkpoint["config"]
-    keys = ("model", "features", "dataset", "protocol", "sample_rate", "filter_length")
+    keys = ("model", "features", "dataset", "sample_rate", "filter_length")
     if any(saved.get(key) != cfg.get(key) for key in keys):
-        raise ValueError("SFANC model, features, lengths or clip protocol differs from training checkpoint.")
+        raise ValueError("SFANC model, features, sample rate or filter length differs from training checkpoint.")
     if _forgetting_factor(saved) != _forgetting_factor(cfg):
         raise ValueError("Configured forgetting factor differs from the training checkpoint.")
+    metadata = {"mode": "same_environment", "weights_frozen": True}
+    if allow_cross_path:
+        metadata = _cross_path_metadata(cfg, bundle, checkpoint)
+        metadata["normalizer_source"] = bundle.get("normalizer_source", "checkpoint training split")
+        for key in (
+            "model", "features", "dataset", "sample_rate", "filter_length",
+            "primary_length", "secondary_length", "wiener", "prior", "metrics",
+            "seed", "training",
+        ):
+            if saved.get(key) != cfg.get(key):
+                raise ValueError(
+                    f"Frozen cross-path evaluation cannot change checkpoint setting {key!r}."
+                )
+        # Expected counts describe manifest generation, not model behaviour. The
+        # evaluation-only manifest intentionally omits train/validation counts.
+        saved_sfanc = {key: value for key, value in saved.get("sfanc", {}).items()
+                       if key != "expected_counts"}
+        current_sfanc = {key: value for key, value in cfg["sfanc"].items()
+                         if key != "expected_counts"}
+        if saved_sfanc != current_sfanc:
+            raise ValueError("Frozen cross-path evaluation cannot change checkpoint setting 'sfanc'.")
+        ignored_protocol = {
+            "evaluation_only", "train_environments", "validation_environments",
+            "test_environments",
+        }
+        for key, value in cfg["protocol"].items():
+            if key in ignored_protocol:
+                continue
+            if saved.get("protocol", {}).get(key) != value:
+                raise ValueError(
+                    f"Frozen cross-path evaluation cannot change checkpoint protocol field {key!r}."
+                )
+    else:
+        if checkpoint["bank_sha256"] != sha256(cfg["bank_file"]):
+            raise ValueError(
+                "Checkpoint belongs to a different bank. Retrain using this bank, "
+                "or use the explicit frozen cross-path evaluation entry."
+            )
+        if saved.get("protocol") != cfg.get("protocol"):
+            raise ValueError("SFANC clip protocol differs from the training checkpoint.")
     model = ANCTransformer(cfg, bundle)
     model.load_state_dict(checkpoint["model_state"], strict=True)
+    bundle["evaluation_metadata"] = metadata
+    selected_checkpoint = checkpoint_file or cross_checkpoint or cfg["checkpoint_file"]
+    bundle["checkpoint_sha256"] = sha256(selected_checkpoint)
+    bundle["checkpoint_path"] = str(Path(selected_checkpoint).resolve())
+    metadata["checkpoint_sha256"] = bundle["checkpoint_sha256"]
+    metadata["checkpoint_path"] = bundle["checkpoint_path"]
     return model.to(device_for(cfg["training"]["device"])).eval(), bundle, checkpoint
 
 
@@ -194,21 +310,35 @@ def write_csv(path, rows):
 
 
 # 导出明细、汇总及离线同帧评分协议，并打印各方法的整体声学指标。
-def save_evaluation(cfg, rows, split, prefix, checkpoint):
+def save_evaluation(cfg, rows, split, prefix, checkpoint, evaluation_metadata=None):
     root = Path(cfg["output_dir"])
     summary = summarize(rows)
     write_csv(root / f"{prefix}_{split}_episodes.csv", rows)
     write_csv(root / f"{prefix}_{split}_summary.csv", summary)
-    dump_json(root / f"{prefix}_{split}_summary.json", {
+    payload = {
         "summary": summary, "split": split,
         "filter_output_mode": cfg.get("model", {}).get("filter_output_mode"),
         "split_protocol": cfg["protocol"],
-        "checkpoint_epoch": checkpoint["epoch"], "bank_sha256": checkpoint["bank_sha256"],
+        "checkpoint_epoch": checkpoint["epoch"],
+        "checkpoint_path": (evaluation_metadata or {}).get(
+            "checkpoint_path", str(Path(cfg["checkpoint_file"]).resolve())
+        ),
+        "checkpoint_sha256": (evaluation_metadata or {}).get(
+            "checkpoint_sha256", sha256(cfg["checkpoint_file"])
+        ),
+        "checkpoint_bank_sha256": checkpoint["bank_sha256"],
+        "evaluation_bank_sha256": sha256(cfg["bank_file"]),
         "forgetting_factor": _forgetting_factor(cfg),
         "training_objective": "frame residual MSE with normalized exponential weights, newest sample weight 1 before normalization",
         "evaluation_protocol": "Offline same-frame observation and scoring with zero initial state and a fixed FIR per frame.",
         "reference_note": "The environment prior is independently calibrated. Broadband NR uses full-frame signal energies.",
-    })
+    }
+    if evaluation_metadata is not None:
+        payload["evaluation_metadata"] = evaluation_metadata
+    if evaluation_metadata is not None and evaluation_metadata.get("mode") == "frozen_cross_path":
+        if payload["evaluation_bank_sha256"] != evaluation_metadata["evaluation_bank_sha256"]:
+            raise ValueError("Evaluation bank changed during cross-path scoring.")
+    dump_json(root / f"{prefix}_{split}_summary.json", payload)
     for row in summary:
         if row["environment_id"] == "ALL":
             print(f"{row['method']}: residual MSE={row['mean_residual_mse']:.6e}; "

@@ -7,12 +7,22 @@ from utils import common_parser, load_config
 def main():
     parser = common_parser(__doc__)
     parser.add_argument("--split", choices=("validation", "test"), default="test")
+    parser.add_argument(
+        "--cross-path", action="store_true",
+        help="Allow a new prior bank and path-disjoint test environment with frozen model weights.",
+    )
     args = parser.parse_args()
+    if args.cross_path and args.split != "test":
+        parser.error("--cross-path is a held-out generalization entry and requires --split test.")
     cfg = load_config(args.config)
-    model, bundle, checkpoint = load_model(cfg)
+    model, bundle, checkpoint = load_model(cfg, allow_cross_path=args.cross_path)
     methods = ("zero_filter", "environment_prior", "transformer")
     rows = evaluate(cfg, model, bundle, args.split, methods)
-    save_evaluation(cfg, rows, args.split, "comparison", checkpoint)
+    prefix = "cross_path_comparison" if args.cross_path else "comparison"
+    save_evaluation(
+        cfg, rows, args.split, prefix, checkpoint,
+        evaluation_metadata=bundle.get("evaluation_metadata"),
+    )
 
 
 if __name__ == "__main__":

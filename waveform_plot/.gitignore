@@ -1,0 +1,4 @@
+outputs/
+.matplotlib/
+.validation/
+__pycache__/

@@ -25,6 +25,20 @@ def load_config(path=DEFAULT_CONFIG):
         raise ValueError("Use an SFANC configuration with protocol.mode=sfanc.")
     for key in ("data_root", "output_dir", "bank_file", "checkpoint_file"):
         cfg[key] = str((source.parent / cfg[key]).resolve())
+    cross_path = cfg.get("cross_path", {})
+    if cross_path.get("checkpoint_file"):
+        cfg["cross_path_checkpoint"] = str((source.parent / cross_path["checkpoint_file"]).resolve())
+    if cross_path:
+        unknown = set(cross_path) - {"checkpoint_file", "required_checkpoint_format",
+                                    "model_weight_policy", "allow_bank_change"}
+        if unknown:
+            raise ValueError(f"Unknown cross_path settings: {sorted(unknown)}.")
+        if cross_path.get("required_checkpoint_format") not in (None, 6):
+            raise ValueError("cross_path.required_checkpoint_format must be 6.")
+        if cross_path.get("model_weight_policy") not in (None, "strict_state_dict"):
+            raise ValueError("cross_path.model_weight_policy must be strict_state_dict.")
+        if cross_path.get("allow_bank_change") not in (None, True):
+            raise ValueError("cross_path.allow_bank_change must be true when provided.")
     cfg["config_file"] = str(source)
     return validate_sfanc_config(cfg, source.parent)
 

@@ -1,0 +1,92 @@
+# Step 2: build the Wiener prior W2 only. Do not run experiments.train with this file.
+seed: 2026
+sample_rate: 16000
+primary_length: 512
+secondary_length: 256
+filter_length: 1024
+data_root: /home/zqbai/Dataset/Synthesized_Dataset
+manifest_file: results/sfanc_path2_generalization/path2_test_manifest.json
+bank_file: wiener/sfanc_path2_priors.pt
+output_dir: results/sfanc_path2_generalization
+checkpoint_file: checkpoints/sfanc_path1_residual_spectrum_best.pt
+
+sfanc:
+  split_dirs:
+    train: Training_data
+    validation: Validate_data
+    test: Testing_data
+  expected_counts: {test: 2000}
+  extensions: [.wav]
+  waveform_key: null
+  pairing: round_robin
+
+environments:
+  - id: path_2
+    primary_file: /home/zqbai/Dataset/Path/path_2/Primary_path.mat
+    secondary_file: /home/zqbai/Dataset/Path/path_2/Secondary_path.mat
+    primary_key: null
+    secondary_key: null
+    sample_rate: 16000
+
+protocol:
+  mode: sfanc
+  evaluation_only: true
+  train_environments: []
+  validation_environments: []
+  test_environments: [path_2]
+
+wiener:
+  ridge_ratios: [0.0, 0.00000001, 0.0000001, 0.000001, 0.00001, 0.0001, 0.001, 0.01, 0.1, 1.0]
+
+prior:
+  low_hz: 20.0
+  high_hz: 7980.0
+  fit_seconds: 30.0
+  validation_seconds: 10.0
+  warmup_seconds: 0.25
+  filter_order: 6
+  seed: 2026
+
+features:
+  observation_seconds: 1.0
+  input_mode: log_spectrum
+  n_fft: 512
+  hop_length: 128
+  frequency_bins: 129
+  normalization_max_clips: 256
+
+dataset:
+  score_mode: full_clip
+
+model:
+  architecture: prior_adaptive
+  prior_mode: sample
+  filter_output_mode: direct
+  prior_tokenizer: linear
+  prior_normalize: false
+  prior_hidden_dim: 256
+  prior_frequency_embedding: true
+  filter_scale_mode: unit
+  prior_tokens: 32
+  rope_base: 10000.0
+  d_model: 64
+  nhead: 4
+  encoder_layers: 2
+  decoder_layers: 2
+  dim_feedforward: 128
+  dropout: 0.1
+
+training:
+  epochs: 40
+  batch_size: 16
+  learning_rate: 0.0001
+  weight_decay: 0.0001
+  gradient_clip: 1.0
+  forgetting_factor: 0.999
+  num_workers: 0
+  device: auto
+  allow_partial: false
+
+metrics:
+  n_fft: 2048
+  hop_length: 512

@@ -12,6 +12,22 @@ from models.anc_transformer import ANCTransformer
 from utils import common_parser, device_for, dump_json, load_config, load_torch, seed_everything, sha256
 
 
+def _same_normalizer(left, right):
+    if left is None or right is None:
+        return left is right
+    if not isinstance(left, dict) or not isinstance(right, dict) or left.keys() != right.keys():
+        return False
+    for key in left:
+        if torch.is_tensor(left[key]) or torch.is_tensor(right[key]):
+            if not (torch.is_tensor(left[key]) and torch.is_tensor(right[key])):
+                return False
+            if not torch.equal(left[key], right[key]):
+                return False
+        elif left[key] != right[key]:
+            return False
+    return True
+
+
 # 遍历一次数据集：每个训练 batch 更新一次网络参数，验证时仅前向，并按实际帧数汇总指标。
 def _run_pass(cfg, model, loader, device, optimizer=None):
     training = optimizer is not None
@@ -55,6 +71,7 @@ def train(cfg):
     bank_digest = sha256(cfg["bank_file"])
     factor = _forgetting_factor(cfg)
     frame_samples = bundle["manifest"]["frames"]
+    feature_normalizer = bundle.get("normalizer")
     parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Device={device}; trainable parameters={parameters}; train episodes={len(train_loader.dataset)}", flush=True)
 
@@ -77,6 +94,7 @@ def train(cfg):
                 "environment_ids": bundle["environment_ids"],
                 "calibration": "independent broadband Wiener prior per environment",
             },
+            "feature_normalizer": feature_normalizer,
             "model_state": model.state_dict(),
             "trainable_parameters": parameters,
         }
@@ -117,6 +135,8 @@ def train(cfg):
     selected = load_torch(destination)
     if selected["epoch"] != best_epoch:
         raise RuntimeError("Selected checkpoint does not match the validation-selection state.")
+    if not _same_normalizer(selected.get("feature_normalizer"), feature_normalizer):
+        raise RuntimeError("Selected checkpoint normalizer does not match the training bundle.")
     model.load_state_dict(selected["model_state"])
     validation_rows = evaluate(cfg, model, bundle, "validation")
     save_evaluation(cfg, validation_rows, "validation", "selected", selected)

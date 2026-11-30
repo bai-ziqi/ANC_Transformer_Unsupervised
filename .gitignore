@@ -7,4 +7,5 @@ wiener/*_targets/
 wiener/*_priors.npz
 wiener/*_priors.json
 results/
+data/path_2/
 .venv/

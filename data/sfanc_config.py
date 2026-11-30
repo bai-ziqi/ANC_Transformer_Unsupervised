@@ -19,16 +19,25 @@ def validate_sfanc_config(cfg, base):
         raise ValueError("environments must have unique, nonempty string ids.")
     for item in environments:
         for key in ("primary_file", "secondary_file"):
-            item[key] = str((Path(base) / item[key]).resolve())
+            raw_path = Path(item[key])
+            item[key] = str(raw_path.resolve()) if raw_path.is_absolute() else str((Path(base) / raw_path).resolve())
         declared = item.get("sample_rate", cfg["sample_rate"])
         if declared is not None and declared != cfg["sample_rate"]:
             raise ValueError(f"Environment {item['id']} sample rate differs from the noise rate.")
     for split in ("train", "validation", "test"):
         values = cfg["protocol"].get(f"{split}_environments", [])
-        if not values or len(set(values)) != len(values) or not set(values).issubset(ids):
+        if not isinstance(values, list) or len(set(values)) != len(values) or not set(values).issubset(ids):
             raise ValueError(f"protocol.{split}_environments must reference known environment ids.")
         if split not in cfg["sfanc"]["split_dirs"]:
             raise ValueError(f"sfanc.split_dirs is missing {split}.")
+    evaluation_only = cfg["protocol"].get("evaluation_only", False)
+    if not isinstance(evaluation_only, bool):
+        raise ValueError("protocol.evaluation_only must be boolean.")
+    if evaluation_only:
+        if cfg["protocol"]["train_environments"] or cfg["protocol"]["validation_environments"]:
+            raise ValueError("Evaluation-only protocol cannot assign train/validation environments.")
+        if not cfg["protocol"]["test_environments"]:
+            raise ValueError("Evaluation-only protocol requires test environments.")
     cfg["sfanc"].setdefault("pairing", "round_robin")
     cfg["sfanc"].setdefault("waveform_key", None)
     cfg["sfanc"].setdefault("extensions", [".wav"])

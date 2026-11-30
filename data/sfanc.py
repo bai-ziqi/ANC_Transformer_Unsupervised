@@ -45,8 +45,11 @@ def _validate_frame_config(cfg):
 # 按已有的数据集划分扫描音频、核对帧长，并为每个“音频—环境”配对生成清单记录。
 def inspect_sfanc(cfg, limit=None, *, save=True):
     _validate_frame_config(cfg)
+    evaluation_only = bool(cfg["protocol"].get("evaluation_only", False))
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
         raise ValueError("limit must be a positive number of source clips per split.")
+    if evaluation_only and limit is not None:
+        raise ValueError("evaluation_only manifests require every test clip; omit --limit.")
     root = Path(cfg["data_root"])
     settings = cfg["sfanc"]
     environments = load_environments(cfg)
@@ -63,6 +66,17 @@ def inspect_sfanc(cfg, limit=None, *, save=True):
                for other in split_roots):
             raise ValueError("SFANC split directories must be distinct and must not contain each other.")
         split_roots.append(directory)
+        active_ids = [str(value) for value in cfg["protocol"][f"{split}_environments"]]
+        if len(set(active_ids)) != len(active_ids) or not set(active_ids) <= set(environment_ids):
+            raise ValueError(f"Invalid {split} environment ids: {active_ids}.")
+        if evaluation_only:
+            if split != "test" and active_ids:
+                raise ValueError("evaluation_only manifests must leave train/validation environments empty.")
+            if split == "test" and not active_ids:
+                raise ValueError("evaluation_only manifests require a test environment.")
+        if evaluation_only and split != "test":
+            source_counts[split] = 0
+            continue
         if not directory.is_dir():
             raise FileNotFoundError(f"Missing {split} directory: {directory}.")
         paths = sorted((path for path in directory.rglob("*") if path.is_file()
@@ -72,10 +86,11 @@ def inspect_sfanc(cfg, limit=None, *, save=True):
         if expected is not None and len(paths) != expected:
             raise ValueError(f"{split}: expected {expected} source clips, found {len(paths)} in {directory}.")
         if not paths:
+            if evaluation_only and split != "test":
+                continue
             raise ValueError(f"No supported noise clips in {directory}.")
-        active_ids = [str(value) for value in cfg["protocol"][f"{split}_environments"]]
-        if not active_ids or len(set(active_ids)) != len(active_ids) or not set(active_ids) <= set(environment_ids):
-            raise ValueError(f"Invalid {split} environment ids: {active_ids}.")
+        if not active_ids:
+            continue
         for index, path in enumerate(paths):
             resolved = path.resolve()
             if resolved in seen_paths:
@@ -113,6 +128,7 @@ def inspect_sfanc(cfg, limit=None, *, save=True):
         "protocol": cfg["protocol"], "pairing": pairing, "records": records,
         "source_counts": source_counts, "expected_counts": settings.get("expected_counts", {}),
         "frames": _FRAME_SAMPLES, "partial": limit is not None,
+        "evaluation_only": evaluation_only,
         "limit_per_split": limit,
         "evaluation_protocol": "offline same-frame observation and residual scoring; causal zero-state filtering",
         "identity_note": "Split membership is preserved. Resolved source-path duplicates are rejected; copied content and overlapping source recordings are not inferred from filenames.",
@@ -137,10 +153,14 @@ def load_noise(record, cfg):
 
 
 # 用去重后的训练帧估计对数频谱均值与标准差；波形卷积前端直接使用原始观测。
-def fit_sfanc_normalizer(cfg, manifest):
+def fit_sfanc_normalizer(cfg, manifest, normalizer_override=None, ignore_missing_splits=False):
     if cfg["features"].get("input_mode", "log_spectrum") == "waveform_conv":
         return None
     unique = {record["sample_id"]: record for record in manifest["records"] if record["split"] == "train"}
+    if not unique and (manifest.get("evaluation_only") or ignore_missing_splits):
+        if normalizer_override is None:
+            raise ValueError("Evaluation-only loading requires the checkpoint feature normalizer.")
+        return normalizer_override
     records = list(unique.values())
     maximum = int(cfg["features"].get("normalization_max_clips", 256))
     if maximum <= 0 or not records:
@@ -171,6 +191,23 @@ def _validate_manifest_sources(cfg, manifest):
         _validate_frame(record["sample_rate"], record["frames"], record["path"])
     settings = cfg["sfanc"]
     extensions = {str(value).lower() for value in settings.get("extensions", [".wav"])}
+    evaluation_only = bool(manifest.get("evaluation_only", False))
+    if evaluation_only:
+        test_root = (Path(cfg["data_root"]) / settings["split_dirs"]["test"]).resolve()
+        records = {record["path"]: record for record in manifest["records"]
+                   if record["split"] == "test"}
+        paths = sorted((path for path in test_root.rglob("*")
+                        if path.is_file() and path.suffix.lower() in extensions),
+                       key=lambda path: path.as_posix())
+        if len(paths) != manifest["source_counts"]["test"]:
+            raise ValueError("SFANC test source count changed; rebuild the manifest.")
+        if {str(path.resolve()) for path in paths} != set(records):
+            raise ValueError("SFANC test source membership changed; rebuild the manifest.")
+        for path, record in records.items():
+            stat = Path(path).stat()
+            if stat.st_size != record["size"] or stat.st_mtime_ns != record["mtime_ns"]:
+                raise ValueError(f"Source clip changed since inspection: {path}.")
+        return
     for split in _SPLITS:
         directory = (Path(cfg["data_root"]) / settings["split_dirs"][split]).resolve()
         paths = sorted((path for path in directory.rglob("*") if path.is_file()
@@ -190,13 +227,15 @@ def _validate_manifest_sources(cfg, manifest):
 
 
 # 加载清单与独立校准的环境先验，核对主、次级路径，再准备前端归一化信息。
-def load_training_bundle(cfg):
+def load_training_bundle(cfg, normalizer_override=None):
     _validate_frame_config(cfg)
     manifest_path = Path(cfg["manifest_file"])
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("format_version") != 3 or manifest.get("protocol_mode") != "sfanc":
         raise ValueError("Expected an SFANC format-3 manifest; rebuild the data manifest.")
-    if manifest.get("partial") and not cfg.get("training", {}).get("allow_partial", False):
+    cross_path_evaluation = bool(cfg.get("protocol", {}).get("evaluation_only", False))
+    if (manifest.get("partial") and not cfg.get("training", {}).get("allow_partial", False)
+            and not cross_path_evaluation):
         raise ValueError("Manifest is partial. Build a full manifest or set training.allow_partial=true for a smoke run.")
     for name in ("sample_rate", "filter_length", "primary_length", "secondary_length"):
         if manifest.get(name) != cfg[name]:
@@ -231,7 +270,9 @@ def load_training_bundle(cfg):
             if not np.array_equal(actual, environment[source]):
                 raise ValueError(f"Prior bank has different {source} coefficients for {environment_id}.")
     bundle["manifest"] = manifest
-    bundle["normalizer"] = fit_sfanc_normalizer(cfg, manifest)
+    bundle["normalizer"] = fit_sfanc_normalizer(cfg, manifest, normalizer_override)
+    if bundle["normalizer"] is None and normalizer_override is not None:
+        bundle["normalizer"] = normalizer_override
     return bundle
 
 

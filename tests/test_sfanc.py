@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -189,3 +190,101 @@ def test_changed_source_is_rejected(sfanc_config):
     sf.write(record["path"], np.zeros(16000), 48000, subtype="FLOAT")
     with pytest.raises(ValueError, match="sample rate"):
         inspect_sfanc(sfanc_config)
+
+
+def test_evaluation_only_manifest_ignores_train_and_validation_dirs(sfanc_config):
+    build_priors(sfanc_config)
+    sfanc_config["protocol"] = {
+        "mode": "sfanc",
+        "evaluation_only": True,
+        "train_environments": [],
+        "validation_environments": [],
+        "test_environments": ["path_1"],
+    }
+    sfanc_config["sfanc"]["expected_counts"] = {"test": 1}
+    for split in ("train", "validation"):
+        shutil.rmtree(Path(sfanc_config["data_root"]) / sfanc_config["sfanc"]["split_dirs"][split])
+    manifest = inspect_sfanc(sfanc_config)
+    assert manifest["evaluation_only"]
+    assert manifest["source_counts"] == {"train": 0, "validation": 0, "test": 1}
+    assert {record["split"] for record in manifest["records"]} == {"test"}
+    assert len(SfancDataset(sfanc_config, load_training_bundle(sfanc_config), "test")) == 1
+
+
+def test_same_environment_loader_still_rejects_cross_path_bank(sfanc_config):
+    inspect_sfanc(sfanc_config)
+    build_priors(sfanc_config)
+    checkpoint = train(sfanc_config)
+    cross_cfg = copy.deepcopy(sfanc_config)
+    cross_cfg["protocol"] = {
+        "mode": "sfanc",
+        "evaluation_only": True,
+        "train_environments": [],
+        "validation_environments": [],
+        "test_environments": ["path_1"],
+    }
+    cross_cfg["bank_file"] = str(Path(sfanc_config["bank_file"]).with_name("other_bank.pt"))
+    cross_cfg["manifest_file"] = str(Path(sfanc_config["manifest_file"]).with_name("evaluation.json"))
+    inspect_sfanc(cross_cfg)
+    build_priors(cross_cfg)
+    with pytest.raises(ValueError, match="different bank"):
+        load_model(cross_cfg)
+    with pytest.raises(ValueError, match="train/validation environments"):
+        load_model(cross_cfg, allow_cross_path=True)
+    assert checkpoint["feature_normalizer"] is not None
+
+
+def test_cross_path_loads_legacy_checkpoint_with_new_bank(sfanc_config, tmp_path):
+    inspect_sfanc(sfanc_config)
+    build_priors(sfanc_config)
+    checkpoint = train(sfanc_config)
+    checkpoint_file = Path(sfanc_config["checkpoint_file"])
+    legacy = torch.load(checkpoint_file, map_location="cpu", weights_only=True)
+    legacy.pop("feature_normalizer", None)
+    legacy.pop("normalizer", None)
+    torch.save(legacy, checkpoint_file)
+
+    primary = np.zeros(512)
+    primary[[0, 4, 17, 63]] = [0.72, -0.11, 0.035, -0.012]
+    secondary = np.zeros(256)
+    secondary[[0, 5, 21, 82]] = [0.68, 0.09, -0.025, 0.008]
+    primary_file = tmp_path / "Primary_path_2.mat"
+    secondary_file = tmp_path / "Secondary_path_2.mat"
+    savemat(primary_file, {"P": primary[:, None], "fs": 16000})
+    savemat(secondary_file, {"S": secondary[None], "Fs": 16000})
+
+    cross_cfg = copy.deepcopy(sfanc_config)
+    cross_cfg["environments"] = [{
+        "id": "path_2", "primary_file": str(primary_file),
+        "secondary_file": str(secondary_file), "primary_key": None,
+        "secondary_key": None, "sample_rate": 16000,
+    }]
+    cross_cfg["protocol"] = {
+        "mode": "sfanc", "evaluation_only": True,
+        "train_environments": [], "validation_environments": [],
+        "test_environments": ["path_2"],
+    }
+    cross_cfg["manifest_file"] = str(tmp_path / "path2_manifest.json")
+    cross_cfg["bank_file"] = str(tmp_path / "path2_priors.pt")
+    cross_cfg["sfanc"]["expected_counts"] = {"test": 1}
+    cross_cfg["cross_path"] = {
+        "checkpoint_file": str(checkpoint_file),
+        "required_checkpoint_format": 6,
+        "model_weight_policy": "strict_state_dict",
+        "allow_bank_change": True,
+    }
+    cross_cfg["cross_path_checkpoint"] = str(checkpoint_file)
+    inspect_sfanc(cross_cfg)
+    build_priors(cross_cfg)
+
+    model, bundle, loaded = load_model(cross_cfg, allow_cross_path=True)
+    assert bundle["environment_ids"] == ["path_2"]
+    assert bundle["normalizer"]["source_split"] == "train"
+    assert bundle["evaluation_metadata"]["mode"] == "frozen_cross_path"
+    assert bundle["evaluation_metadata"]["evaluation_environments"] == ["path_2"]
+    assert "recomputed from checkpoint manifest" in bundle["normalizer_source"]
+    assert not model.training
+    expected_state = checkpoint["model_state"]
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value.cpu(), expected_state[name].cpu(), rtol=0, atol=0)
+    assert loaded["bank_sha256"] != bundle["evaluation_metadata"]["evaluation_bank_sha256"]

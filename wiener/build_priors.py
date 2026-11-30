@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,31 @@ from scipy.signal import butter, sosfilt
 from data.environments import load_environments
 from utils import bank_signature_cfg, dump_json, load_config
 from wiener.calculate_wiener import energy_diagnostics, fit_wiener_array
+
+
+_OVERRIDE_SECTIONS = {"wiener", "prior"}
+
+
+def parse_override(text):
+    """Parse a JSON scalar override for a separate prior-calibration run."""
+    if "=" not in text:
+        raise ValueError(f"--override requires SECTION.KEY=VALUE, got {text!r}.")
+    path, value_text = text.split("=", 1)
+    parts = path.strip().split(".")
+    if len(parts) != 2 or parts[0] not in _OVERRIDE_SECTIONS or not parts[1]:
+        raise ValueError(f"Override must target wiener.* or prior.*, got {text!r}.")
+    try:
+        value = json.loads(value_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Override value must be valid JSON, got {text!r}.") from exc
+    return parts[0], parts[1], value
+
+
+def apply_overrides(cfg, overrides):
+    for text in overrides:
+        section, key, value = parse_override(text)
+        cfg[section][key] = value
+    return cfg
 
 
 def _calibration_signal(settings, sample_rate, seconds, warmup, environment_id, stream):
@@ -127,10 +153,15 @@ def build_priors(cfg):
 
 
 def main():
-    parser = argparse.ArgumentParser(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
+    parser.add_argument("--override", action="append", default=[], metavar="SECTION.KEY=JSON",
+                        help="Explicit prior calibration override; repeatable.")
     args = parser.parse_args()
-    build_priors(load_config(args.config))
+    try:
+        build_priors(apply_overrides(load_config(args.config), args.override))
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
