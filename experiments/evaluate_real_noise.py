@@ -51,6 +51,11 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--environment-id", default="path_1", help="先验库中的声学环境编号。")
     parser.add_argument(
+        "--cross-path",
+        action="store_true",
+        help="允许使用与 checkpoint 不同 bank 的未见环境，模型权重保持冻结。",
+    )
+    parser.add_argument(
         "--output-dir",
         default="results/real_noise_evaluation",
         help="逐秒 CSV、汇总 CSV 和汇总 JSON 的输出目录。",
@@ -79,6 +84,8 @@ def load_model_bundle(
     bank_file: str | Path,
     environment_id: str,
     device_name: str,
+    *,
+    allow_bank_change: bool = False,
 ) -> tuple[ANCTransformer, dict, dict, int, torch.device]:
     checkpoint_path = Path(checkpoint_file).expanduser().resolve()
     bank_path = Path(bank_file).expanduser().resolve()
@@ -96,7 +103,9 @@ def load_model_bundle(
             f"checkpoint 必须在 {FRAME_SAMPLES} 点帧上训练；"
             f"实际记录为 {checkpoint.get('frame_samples')!r}。"
         )
-    if checkpoint.get("bank_sha256") != sha256(bank_path):
+    checkpoint_bank_sha256 = checkpoint.get("bank_sha256")
+    evaluation_bank_sha256 = sha256(bank_path)
+    if not allow_bank_change and checkpoint_bank_sha256 != evaluation_bank_sha256:
         raise ValueError("环境先验库的 SHA-256 与 checkpoint 不一致，不能混用。")
     if bank.get("format_version") != 3:
         raise ValueError("本脚本要求 format-3 环境先验库。")
@@ -112,6 +121,22 @@ def load_model_bundle(
     cfg = checkpoint["config"]
     if cfg.get("sample_rate") != SAMPLE_RATE:
         raise ValueError("checkpoint 配置不是 16 kHz SFANC 模型。")
+    for key in ("filter_length", "primary_length", "secondary_length"):
+        if bank.get(key) != cfg.get(key):
+            raise ValueError(f"环境先验库与 checkpoint 的 {key} 不一致。")
+
+    if allow_bank_change:
+        protocol = cfg.get("protocol", {})
+        checkpoint_environments = set(protocol.get("train_environments", []))
+        checkpoint_environments.update(protocol.get("validation_environments", []))
+        checkpoint_environments.update(protocol.get("test_environments", []))
+        if not checkpoint_environments:
+            raise ValueError("跨路径真噪声评估要求 checkpoint 记录训练或验证环境。")
+        if environment_id in checkpoint_environments:
+            raise ValueError(
+                f"环境 {environment_id!r} 已出现在 checkpoint 训练、验证或测试协议中，"
+                "不能作为跨路径真噪声环境。"
+            )
 
     state = checkpoint["model_state"]
     input_mode = cfg["features"].get("input_mode", "log_spectrum")
@@ -467,7 +492,8 @@ def main() -> None:
     output_dir = Path(args.output_dir).expanduser().resolve()
 
     model, bank, checkpoint, environment_index, device = load_model_bundle(
-        checkpoint_path, bank_path, args.environment_id, args.device
+        checkpoint_path, bank_path, args.environment_id, args.device,
+        allow_bank_change=args.cross_path,
     )
     waveform, audio_info = load_real_noise(wav_path, allow_resample=not args.no_resample)
     frames, dropped_tail_samples = split_complete_seconds(waveform)
@@ -516,6 +542,9 @@ def main() -> None:
             "checkpoint_epoch": int(checkpoint["epoch"]),
             "bank": str(bank_path),
             "bank_sha256": sha256(bank_path),
+            "checkpoint_bank_sha256": checkpoint.get("bank_sha256"),
+            "cross_path": bool(args.cross_path),
+            "bank_environment_ids": list(bank.get("environment_ids", [])),
             "environment_id": str(args.environment_id),
             "wav": str(wav_path),
             "wav_sha256": sha256(wav_path),

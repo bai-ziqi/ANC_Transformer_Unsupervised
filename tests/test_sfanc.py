@@ -18,6 +18,7 @@ from anc.anc_simulator import simulate_numpy
 from data.environments import load_environments, read_vector
 from data.sfanc import SfancDataset, inspect_sfanc, load_training_bundle
 from experiments.common import evaluate, load_model, losses, save_evaluation
+from experiments.evaluate_real_noise import load_model_bundle as load_real_noise_model_bundle
 from experiments.train import train
 from utils import load_config
 from wiener.build_priors import build_priors
@@ -342,3 +343,15 @@ def test_waveform_conv_cross_path_does_not_require_normalizer(sfanc_config, tmp_
     assert not model.training
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value.cpu(), loaded["model_state"][name].cpu(), rtol=0, atol=0)
+
+    with pytest.raises(ValueError, match="SHA-256"):
+        load_real_noise_model_bundle(
+            waveform_cfg["checkpoint_file"], cross_cfg["bank_file"], "path_2", "cpu"
+        )
+    real_model, real_bank, _, environment_index, _ = load_real_noise_model_bundle(
+        waveform_cfg["checkpoint_file"], cross_cfg["bank_file"], "path_2", "cpu",
+        allow_bank_change=True,
+    )
+    assert environment_index == 0
+    assert real_bank["environment_ids"] == ["path_2"]
+    assert not real_model.training
