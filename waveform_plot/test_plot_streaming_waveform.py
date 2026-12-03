@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 from pathlib import Path
 import struct
 import sys
 import tempfile
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 
@@ -53,6 +55,22 @@ def reference_signals(x, prior, predicted, primary, secondary):
     anti = np.convolve(control, secondary)[:n]
     return {"reference": x, "disturbance": d, "control": control,
             "anti_noise": anti, "residual": d - anti}
+
+
+class BankVector:
+    """Minimal bank tensor interface for routing tests without PyTorch."""
+
+    def __init__(self, values):
+        self.values = np.asarray(values, dtype=np.float64)
+
+    def double(self):
+        return self
+
+    def numpy(self):
+        return self.values
+
+    def numel(self):
+        return self.values.size
 
 
 class StreamingWaveformTests(unittest.TestCase):
@@ -130,9 +148,83 @@ class StreamingWaveformTests(unittest.TestCase):
         self.assertEqual(str(args.checkpoint).replace("\\", "/"), plotting.DEFAULT_CHECKPOINT)
         self.assertEqual(args.block_samples, 128)
         self.assertEqual(args.dpi, 100)
+        self.assertFalse(args.cross_path)
         np.testing.assert_allclose(plotting.fixed_ticks((-0.5, 10.5), 2), [0, 2, 4, 6, 8, 10])
         with self.assertRaises(ValueError):
             plotting.fixed_ticks((0, 10), 0.001)
+
+    def test_cross_path_argument_requires_new_inference(self):
+        args = plotting.parse_args([
+            "--wav", "test.wav", "--bank", "wiener/sfanc_path2_priors.pt",
+            "--environment-id", "path_2", "--cross-path",
+        ])
+        self.assertTrue(args.cross_path)
+        self.assertEqual(args.environment_id, "path_2")
+        with patch("sys.stderr", new=io.StringIO()), self.assertRaises(SystemExit) as raised:
+            plotting.parse_args(["--from-npz", "old_path1.npz", "--cross-path"])
+        self.assertEqual(raised.exception.code, 2)
+
+    # Use distinct rows to prove W2, P2 and S2 are selected together, including
+    # the actual continuous convolution rather than just a mocked replay call.
+    def test_inference_routes_selected_bank_paths_and_cross_path_flag(self):
+        x, prior, predicted, primary, secondary = fixture_data()
+        path_provenance = {
+            "primary": {"path": "/frozen/path_2/Primary_path.mat", "sha256": "p2-sha"},
+            "secondary": {"path": "/frozen/path_2/Secondary_path.mat", "sha256": "s2-sha"},
+        }
+        bank = {
+            "environment_ids": ["path_1", "path_2"],
+            "prior_filters": [BankVector(prior * 7), BankVector(prior)],
+            "primary_paths": [BankVector(primary * 2), BankVector(primary)],
+            "secondary_paths": [BankVector(secondary * 0.5), BankVector(secondary)],
+            "diagnostics": {"path_2": {"path_provenance": path_provenance}},
+        }
+        checkpoint = {"epoch": 7, "bank_sha256": "training-bank-sha"}
+        for cross_path, environment_id, index in ((False, "path_1", 0), (True, "path_2", 1)):
+            with self.subTest(cross_path=cross_path):
+                arguments = [
+                    "--wav", "test.wav", "--checkpoint", "original_waveconv128.pt",
+                    "--bank", "selected_bank.pt", "--environment-id", environment_id,
+                    "--device", "cpu",
+                ]
+                if cross_path:
+                    arguments.append("--cross-path")
+                args = plotting.parse_args(arguments)
+                model = object()
+                loader = Mock(return_value=(model, bank, checkpoint, index, "cpu"))
+                predict, calls = fixture_predictor(predicted)
+                predictor_factory = Mock(return_value=predict)
+                real_noise = ModuleType("experiments.evaluate_real_noise")
+                real_noise.load_model_bundle = loader
+                real_noise.load_real_noise = Mock(return_value=(x.copy(), {"resampled": False}))
+                real_noise.make_filter_predictor = predictor_factory
+                utilities = ModuleType("utils")
+                utilities.sha256 = Mock(side_effect=lambda path: path.name + "-sha")
+                with patch.dict(sys.modules, {
+                    "experiments.evaluate_real_noise": real_noise, "utils": utilities,
+                }):
+                    actual, provenance = plotting.infer_from_wav(args)
+
+                loader.assert_called_once_with(
+                    args.checkpoint.resolve(), args.bank.resolve(), environment_id, "cpu",
+                    allow_bank_change=cross_path,
+                )
+                predictor_factory.assert_called_once_with(model, bank["prior_filters"][index])
+                self.assertEqual(len(calls), 2)
+                expected = reference_signals(
+                    x, bank["prior_filters"][index].numpy(), predicted,
+                    bank["primary_paths"][index].numpy(), bank["secondary_paths"][index].numpy(),
+                )
+                for key in plotting.SIGNAL_KEYS:
+                    np.testing.assert_allclose(actual[key], expected[key], rtol=1e-12, atol=1e-12)
+                self.assertEqual(provenance["environment_id"], environment_id)
+                self.assertEqual(provenance["environment_index"], index)
+                self.assertEqual(provenance["cross_path"], cross_path)
+                self.assertTrue(provenance["weights_frozen"])
+                self.assertEqual(provenance["checkpoint_bank_sha256"], "training-bank-sha")
+                if cross_path:
+                    self.assertEqual(provenance["path_provenance"], path_provenance)
+                    np.testing.assert_allclose(actual["disturbance"], np.convolve(x, primary)[:x.size])
 
     # 旧先验启动存档往返后逐点一致，重绘不得偷偷改成零启动或篡改来源记录。
     def test_npz_round_trip(self):

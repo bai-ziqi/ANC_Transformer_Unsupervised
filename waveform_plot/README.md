@@ -39,13 +39,30 @@ python waveform_plot/plot_streaming_waveform.py \
 
 可以通过 `--checkpoint` 覆盖默认检查点。加载使用项目现有的严格格式、环境、模型权重和 SHA-256 检查；不自动重新生成先验库。
 
+## path2 跨路径回放
+
+使用原 waveconv128 checkpoint 和已冻结的 path2 先验库，显式开启跨路径入口：
+
+```bash
+python waveform_plot/plot_streaming_waveform.py \
+  --wav /实际路径/Aircraft.wav \
+  --checkpoint checkpoints/sfanc_path1_residual_waveconv128_best.pt \
+  --bank wiener/sfanc_path2_priors.pt \
+  --environment-id path_2 \
+  --cross-path --device cuda
+```
+
+网络条件输入为 bank 中 path_2 的 W2；主路径和次级路径也从同一条目读取 P2/S2，计算 `d=P2*x`、`u=FIR*x`、`e=d-S2*u`。模型架构与权重从原 checkpoint 严格恢复，不训练。只有 `--cross-path` 才允许更换 bank，同时检查所选环境未出现在 checkpoint 的原环境协议中；普通模式仍要求 bank 哈希一致。
+
+使用的是 W2 bank 中冻结保存的路径系数，不重新读取 MAT 文件。`run.json` 和 `signals.npz` 的来源记录包含跨路径标志、环境索引、原/新 bank 哈希及 bank 保存的路径来源。已有正确的 W2 无需重算。必须使用 `--wav` 重新推理；`--from-npz` 只保留原结果的环境，不能通过更换参数把旧 path1 波形变成 path2。
+
 ## 流式口径与曲线含义
 
 - `ANC off`（蓝色）是误差位置扰动 `d = P*x`，不是参考麦克风原始 WAV。
 - `ANC on`（橙色）是残差 `e = d - S*u`，其中 `u` 是实际控制输出。
 - 整段音频只用一个控制器；控制 FIR、主路径、次级路径状态跨秒保留。
 - 首秒使用全零控制 FIR，与 GFANC 一致，此时 `u = 0`、`e = d`；第一秒结束后产生的滤波器从第 16000 个采样点（零基，即 1 s）开始使用，以此类推。
-- 模型推理的条件输入仍为训练时使用的环境 Wiener 先验；置零的仅是启动时实际执行的控制 FIR。先验库仍然必需，无需重新训练。
+- 模型推理的条件输入为选定环境的 Wiener 先验（path2 时为 W2）；置零的仅是启动时实际执行的控制 FIR。先验库仍然必需，无需重新训练。
 - 默认 `realtime=False`，表示可重复的连续流式回放：包含一秒观测等待，不计硬件计算耗时。它是声学路径仿真结果，不是实测误差麦克风录音。
 - 尾部不足一秒仍使用当前滤波器处理，不丢弃、不补零预测；短于一秒的录音全部使用零滤波器。
 - 不额外归一化 WAV，不对两条输出波形分别缩放，不平滑，不抽点。

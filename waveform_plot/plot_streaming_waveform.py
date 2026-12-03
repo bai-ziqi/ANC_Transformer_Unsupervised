@@ -2,7 +2,7 @@
 
 输入文件只读；图片、波形、运行记录和 Matplotlib 缓存均保存在本文件夹中。
 默认采用 realtime=False：保留因果观测等待，但不模拟硬件推理耗时。
-首秒以全零控制 FIR 启动；模型生成滤波器时仍以训练所需的 Wiener 先验为条件。
+首秒以全零控制 FIR 启动；模型生成滤波器时以选定环境的 Wiener 先验为条件。
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ DEFAULT_CHECKPOINT = (
     "/home/zqbai/Project/ANC_Transformer_Unsupervised/"
     "checkpoints/sfanc_path1_residual_waveconv128_best.pt"
 )
-# 与项目波形主实验 YAML 中的 bank_file 一致，实际加载时必须通过 SHA-256 校验。
+# 默认保留同路径主实验；跨路径时显式指定新 bank、环境及 --cross-path。
 DEFAULT_BANK = PROJECT_ROOT / "wiener" / "sfanc_path1_residual_priors.pt"
 SIGNAL_KEYS = ("reference", "disturbance", "control", "anti_noise", "residual")
 
@@ -40,8 +40,10 @@ def parse_args(argv=None):
     source.add_argument("--wav", type=Path, help="单声道真实噪声 WAV，默认自动重采样至 16 kHz。")
     source.add_argument("--from-npz", type=Path, help="读取本脚本保存的 signals.npz，仅重新绘图。")
     parser.add_argument("--checkpoint", type=Path, default=Path(DEFAULT_CHECKPOINT))
-    parser.add_argument("--bank", type=Path, default=DEFAULT_BANK, help="匹配检查点的环境先验库。")
+    parser.add_argument("--bank", type=Path, default=DEFAULT_BANK, help="提供所选环境 P、S 和 Wiener 先验的库。")
     parser.add_argument("--environment-id", default="path_1")
+    parser.add_argument("--cross-path", action="store_true",
+                        help="使用新环境的 P/S/Wiener 先验，冻结原 checkpoint 权重；须通过 --wav 重新推理。")
     parser.add_argument("--device", default="auto", help="auto、cpu 或 cuda。")
     parser.add_argument("--no-resample", action="store_true")
     parser.add_argument("--block-samples", type=int, default=128, help="连续输入块长度，默认 128 点。")
@@ -55,6 +57,8 @@ def parse_args(argv=None):
                         help="PNG 分辨率；100 对应 640×480，600 对应 3840×2880。")
     parser.add_argument("--title", default="The ANC Transformer Algorithm")
     args = parser.parse_args(argv)
+    if args.cross_path and args.from_npz is not None:
+        parser.error("--cross-path 必须与 --wav 一起使用；--from-npz 只重绘原环境的已有结果。")
     if args.block_samples <= 0 or args.dpi <= 0:
         parser.error("--block-samples 和 --dpi 必须是正整数。")
     for name in ("xlim", "ylim"):
@@ -121,26 +125,34 @@ def infer_from_wav(args):
     bank_path = args.bank.expanduser().resolve()
     wav_path = args.wav.expanduser().resolve()
     model, bank, checkpoint, index, device = load_model_bundle(
-        checkpoint_path, bank_path, args.environment_id, args.device
+        checkpoint_path, bank_path, args.environment_id, args.device,
+        allow_bank_change=args.cross_path,
     )
     waveform, audio_info = load_real_noise(wav_path, allow_resample=not args.no_resample)
+    # P、S 和先验始终取自当前 bank 的同一个环境条目，不从 checkpoint 配置恢复旧路径。
     prior = bank["prior_filters"][index]
-    # 仅将实际启动控制 FIR 置零；网络条件输入仍使用检查点配套的真实 Wiener 先验。
+    primary_path = bank["primary_paths"][index].double().numpy()
+    secondary_path = bank["secondary_paths"][index].double().numpy()
+    # 仅将实际启动控制 FIR 置零；网络条件输入使用所选环境的 Wiener 先验（path2 时为 W2）。
     predictor = make_filter_predictor(model, prior)
     print(f"连续回放：{waveform.size / SAMPLE_RATE:.6f} s；device={device}；"
           f"environment={args.environment_id}；首秒使用全零 FIR，模型条件仍为 Wiener 先验。", flush=True)
     signals = replay_stream(
         waveform, predictor, prior.double().numpy(),
-        bank["primary_paths"][index].double().numpy(),
-        bank["secondary_paths"][index].double().numpy(), args.block_samples,
+        primary_path, secondary_path, args.block_samples,
     )
     provenance = {
         "checkpoint": str(checkpoint_path), "checkpoint_sha256": sha256(checkpoint_path),
         "checkpoint_epoch": int(checkpoint["epoch"]),
+        "checkpoint_bank_sha256": checkpoint.get("bank_sha256"),
         "bank": str(bank_path), "bank_sha256": sha256(bank_path),
+        "cross_path": args.cross_path, "weights_frozen": True,
+        "bank_environment_ids": list(bank["environment_ids"]), "environment_index": index,
+        "path_provenance": bank.get("diagnostics", {}).get(args.environment_id, {}).get("path_provenance", {}),
         "wav": str(wav_path), "wav_sha256": sha256(wav_path),
         "environment_id": args.environment_id, "device": str(device), "audio": audio_info,
         "filter_length": int(prior.numel()), "input_block_samples": args.block_samples,
+        "primary_length": int(primary_path.size), "secondary_length": int(secondary_path.size),
         "protocol": "streaming_previous_frame", "realtime": False,
         "hardware_inference_latency_included": False,
         "startup_filter": "zero FIR", "states_reset_at_second_boundaries": False,
