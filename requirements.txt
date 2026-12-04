@@ -4,3 +4,4 @@ soundfile>=0.12,<1
 PyYAML>=6,<7
 torch>=2.2,<3
 pytest>=8,<10
+numba>=0.61,<1

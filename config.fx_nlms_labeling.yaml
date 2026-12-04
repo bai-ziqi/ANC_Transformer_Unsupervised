@@ -1,0 +1,40 @@
+# FxNLMS 教师标签配置。基础数据、路径和环境设置来自主 SFANC 配置。
+base_config: config.sfanc.waveconv128.yaml
+
+labeling:
+  output_dir: labels/path1_fx_nlms
+  splits: [train]
+  workers: 0                 # 0 表示使用当前机器的 CPU 核心数。
+  progress_interval: 100
+  resume: true
+  overwrite: false
+  retry_failed: false
+  allow_partial_manifest: false
+  label_format_version: 1
+
+# 正式构建使用的算法参数。请先通过 calibrate_fx_nlms 标定后再固定。
+fx_nlms:
+  initial_filter: zero
+  input_extension: repeat_original_clip
+  reset_filter_between_periods: false
+  reset_secondary_state_between_periods: false
+  save_trajectory: false
+  save_final_filter_only: true
+
+  mu: 0.1
+  delta_mode: relative      # relative 使用 delta_value * filtered-x 当前窗能量。
+  delta_value: 0.000001
+  delta_floor: 0.000000000001
+
+  max_repeats: 100
+  min_repeats: 3
+  stable_periods: 3
+  coefficient_tolerance: 0.0001
+  mse_tolerance: 0.0001
+
+calibration:
+  sample_count: 100
+  seed: 2026
+  mu_candidates: [0.01, 0.03, 0.1, 0.3, 0.5]
+  delta_value_candidates: [0.00000001, 0.000001, 0.0001]
+  max_repeat_candidates: [20, 50, 100]
