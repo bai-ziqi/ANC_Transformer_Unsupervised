@@ -56,6 +56,16 @@ class FxNLMSResult:
     period_coefficient_deltas: np.ndarray
     original_clip_residual_mse: float
     original_clip_disturbance_mse: float
+    # 每周期的 ΔM、完整条件是否通过；首周期的 ΔM 为 NaN。
+    period_mse_deltas: np.ndarray
+    period_condition_passes: np.ndarray
+    # 0 表示从未达到首次收敛，相应的快照全为 NaN。
+    first_convergence_repeat: int
+    first_convergence_filter: np.ndarray
+    # 完成复核不等于最优；还需检查违例次数、累计系数变化和残差改善。
+    verification_repeats_completed: int
+    verification_complete: bool
+    verification_violations: int
 
     @property
     def relative_residual_mse(self) -> float:
@@ -139,6 +149,7 @@ def _fx_nlms_kernel(
     coefficient_tolerance,
     mse_tolerance,
     stable_periods,
+    verification_repeats,
 ):
     """执行逐点 FxNLMS，并在每个完整周期结束后判断收敛。"""
     width = initial_filter.shape[0]
@@ -146,8 +157,15 @@ def _fx_nlms_kernel(
     coefficient = initial_filter.copy()
     control_history = np.zeros(path_length, dtype=np.float64)
     control_history_index = 0
-    period_mses = np.full(max_repeats, np.nan, dtype=np.float64)
-    period_deltas = np.full(max_repeats, np.nan, dtype=np.float64)
+    # max_repeats 是首次收敛的搜索预算；复核预算额外预留，边界处收敛也能完整复核。
+    total_repeats = max_repeats + verification_repeats
+    period_mses = np.full(total_repeats, np.nan, dtype=np.float64)
+    period_deltas = np.full(total_repeats, np.nan, dtype=np.float64)
+    period_mse_deltas = np.full(total_repeats, np.nan, dtype=np.float64)
+    period_passes = np.zeros(total_repeats, dtype=np.bool_)
+    first_convergence_repeat = 0
+    first_convergence_filter = np.full(width, np.nan, dtype=np.float64)
+    verification_violations = 0
     previous_mse = np.inf
     stable_count = 0
     control_peak = 0.0
@@ -157,7 +175,7 @@ def _fx_nlms_kernel(
     last_mse = np.inf
     first_mse = np.nan
 
-    for period_index in range(max_repeats):
+    for period_index in range(total_repeats):
         period_start = period_index * block_samples
         period_stop = period_start + block_samples
         before = coefficient.copy()
@@ -219,9 +237,13 @@ def _fx_nlms_kernel(
             delta_energy += difference * difference
             coefficient_energy += coefficient[tap_index] * coefficient[tap_index]
         coefficient_delta = np.sqrt(delta_energy) / max(np.sqrt(coefficient_energy), 1e-12)
-        mse_delta = abs(period_mse - previous_mse) / max(abs(previous_mse), 1e-12)
+        # 第一周期没有前一周期可比较，明确记为 NaN，不能通过稳定条件。
+        mse_delta = np.nan
+        if period_index > 0:
+            mse_delta = abs(period_mse - previous_mse) / max(abs(previous_mse), 1e-12)
         period_mses[period_index] = period_mse
         period_deltas[period_index] = coefficient_delta
+        period_mse_deltas[period_index] = mse_delta
         last_delta = coefficient_delta
         last_mse = period_mse
         if period_index == 0:
@@ -236,12 +258,28 @@ def _fx_nlms_kernel(
             status = 2
             break
 
-        if actual_repeats >= min_repeats and coefficient_delta < coefficient_tolerance and mse_delta < mse_tolerance:
+        condition_pass = (
+            actual_repeats >= min_repeats
+            and np.isfinite(coefficient_delta) and np.isfinite(mse_delta)
+            and coefficient_delta < coefficient_tolerance and mse_delta < mse_tolerance
+        )
+        period_passes[period_index] = condition_pass
+        if condition_pass:
             stable_count += 1
         else:
             stable_count = 0
-        if stable_count >= stable_periods:
-            status = 1
+        if first_convergence_repeat == 0 and stable_count >= stable_periods:
+            first_convergence_repeat = actual_repeats
+            first_convergence_filter = coefficient.copy()
+
+        # 复核阶段继续逐点更新，所有路径状态保持连续；失败后也不重新计时。
+        if first_convergence_repeat > 0:
+            if actual_repeats > first_convergence_repeat and not condition_pass:
+                verification_violations += 1
+            if actual_repeats >= first_convergence_repeat + verification_repeats:
+                status = 1 if verification_violations == 0 else 3
+                break
+        elif actual_repeats >= max_repeats:
             break
         previous_mse = period_mse
 
@@ -255,6 +293,11 @@ def _fx_nlms_kernel(
         control_peak,
         period_mses,
         period_deltas,
+        period_mse_deltas,
+        period_passes,
+        first_convergence_repeat,
+        first_convergence_filter,
+        verification_violations,
     )
 
 
@@ -272,6 +315,29 @@ def _run_kernel(*args):
     return _COMPILED_FX_NLMS_KERNEL(*args)
 
 
+def finite_mse(signal) -> float:
+    """通过缩放计算 MSE，避免平方/求和的中间溢出；不可表示的结果明确返回 inf。"""
+    signal = np.asarray(signal, dtype=np.float64)
+    if not np.isfinite(signal).all():
+        return float("inf")
+    peak = float(np.max(np.abs(signal)))
+    if peak == 0.0:
+        return 0.0
+    rms = peak * np.sqrt(np.mean((signal / peak) ** 2))
+    if rms > np.sqrt(np.finfo(np.float64).max):
+        return float("inf")
+    return float(rms * rms)
+
+
+def fixed_filter_residual_mse(reference, disturbance, coefficient, secondary) -> float:
+    """固定一份滤波器，从零路径状态评估同一原始片段；非有限结果不会伪装成零。"""
+    if not np.isfinite(coefficient).all():
+        return float("inf")
+    with np.errstate(over="ignore", invalid="ignore"):
+        outcome = simulate_numpy(reference, disturbance, coefficient, secondary, context=0)
+    return finite_mse(outcome["residual"])
+
+
 # 对一条一秒噪声重复运行 FxNLMS，并返回最终 1024 点教师标签。
 def run_fx_nlms(
     reference,
@@ -279,9 +345,15 @@ def run_fx_nlms(
     secondary,
     config: FxNLMSConfig,
     initial_filter=None,
+    *,
+    verification_repeats: int = 0,
 ) -> FxNLMSResult:
-    """从零初值执行周期性 FxNLMS，直到收敛或达到最大重复次数。"""
+    """执行周期性 FxNLMS；默认首次收敛即停止，诊断模式可额外连续复核若干周期。"""
     validate_fx_nlms_config(config)
+    if (isinstance(verification_repeats, bool)
+            or not isinstance(verification_repeats, (int, np.integer))
+            or verification_repeats < 0):
+        raise ValueError("verification_repeats must be a nonnegative integer.")
     reference = _real_vector(reference, "reference")
     primary = _real_vector(primary, "primary")
     secondary = _real_vector(secondary, "secondary")
@@ -298,7 +370,7 @@ def run_fx_nlms(
                 f"initial_filter must contain {config.filter_length} taps; got {coefficient.size}."
             )
 
-    extended_reference = np.tile(reference, config.max_repeats)
+    extended_reference = np.tile(reference, config.max_repeats + verification_repeats)
     disturbance = causal_numpy(extended_reference, primary)
     filtered_reference = causal_numpy(extended_reference, secondary)
     x_pad = np.pad(extended_reference, (config.filter_length - 1, 0))
@@ -315,6 +387,11 @@ def run_fx_nlms(
         control_peak_abs,
         period_mses,
         period_deltas,
+        period_mse_deltas,
+        period_passes,
+        first_convergence_repeat,
+        first_convergence_filter,
+        verification_violations,
     ) = _run_kernel(
         x_pad,
         disturbance,
@@ -331,20 +408,22 @@ def run_fx_nlms(
         float(config.coefficient_tolerance),
         float(config.mse_tolerance),
         int(config.stable_periods),
+        int(verification_repeats),
     )
 
     # 最终标签仍要在原始未拼接的一秒信号上做一次声学仿真，供标签审计使用。
     original_disturbance = causal_numpy(reference, primary)
-    original_outcome = simulate_numpy(
-        reference,
-        original_disturbance,
-        np.asarray(final_filter, dtype=np.float64),
-        secondary,
-        context=0,
+    original_residual_mse = fixed_filter_residual_mse(
+        reference, original_disturbance, final_filter, secondary,
     )
-    original_residual_mse = float(np.mean(original_outcome["residual"] ** 2))
-    original_disturbance_mse = float(np.mean(original_disturbance ** 2))
-    failure_reason = {0: "max_repeats_reached", 1: "", 2: "nonfinite_solution"}[int(status)]
+    original_disturbance_mse = finite_mse(original_disturbance)
+    # 诊断指标非有限时，不把该结果当成可用的收敛标签。
+    if not np.isfinite(original_residual_mse) or not np.isfinite(original_disturbance_mse):
+        status = 2
+    failure_reason = {
+        0: "max_repeats_reached", 1: "", 2: "nonfinite_solution",
+        3: "verification_condition_violated",
+    }[int(status)]
 
     useful_periods = period_mses[:actual_repeats].copy()
     useful_deltas = period_deltas[:actual_repeats].copy()
@@ -361,4 +440,17 @@ def run_fx_nlms(
         period_coefficient_deltas=useful_deltas,
         original_clip_residual_mse=original_residual_mse,
         original_clip_disturbance_mse=original_disturbance_mse,
+        period_mse_deltas=period_mse_deltas[:actual_repeats].copy(),
+        period_condition_passes=period_passes[:actual_repeats].copy(),
+        first_convergence_repeat=int(first_convergence_repeat),
+        first_convergence_filter=first_convergence_filter.copy(),
+        verification_repeats_completed=(
+            int(actual_repeats - first_convergence_repeat) if first_convergence_repeat else 0
+        ),
+        verification_complete=bool(
+            verification_repeats > 0 and first_convergence_repeat > 0
+            and actual_repeats == first_convergence_repeat + verification_repeats
+            and status in (1, 3)
+        ),
+        verification_violations=int(verification_violations),
     )
