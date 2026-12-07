@@ -1,4 +1,4 @@
-"""可微 ANC 的逐帧残差损失，以及相同离线帧上的降噪评估。"""
+"""声学残差/教师系数监督损失，以及完整离线帧上的降噪评估。"""
 from __future__ import annotations
 
 import csv
@@ -112,8 +112,18 @@ def _frame_residual_mses(residual, factor):
     return unweighted, weighted
 
 
-# 每个 batch 只仿真一次；反向传播使用加权 MSE，训练日志同时记录整帧普通 MSE。
+# 按配置选择系数 L2 或声学损失；声学分支每批只仿真一次，同时记录普通和加权 MSE。
 def losses(result, cfg, batch, secondary=None):
+    # 系数监督直接作用于最终 FIR；沿系数维求和、沿 batch 求平均，不经过声学仿真。
+    if cfg["training"].get("objective", "weighted_residual_mse") == "filter_l2":
+        prediction = result["filter"]
+        target = batch["teacher_filter"].to(device=prediction.device, dtype=prediction.dtype)
+        if prediction.ndim != 2 or prediction.shape != target.shape or prediction.shape[-1] != cfg["filter_length"]:
+            raise ValueError("Predicted and teacher filters must have identical [B, filter_length] shapes.")
+        if not torch.isfinite(target).all():
+            raise ValueError("Teacher filters must be finite before computing loss.")
+        loss = (prediction - target).square().sum(dim=-1).mean()
+        return {"loss": loss, "filter_l2": loss}
     factor = _forgetting_factor(cfg)
     residual = _predicted_residual(result, batch, secondary)
     unweighted, weighted = _frame_residual_mses(residual, factor)
@@ -127,8 +137,9 @@ def prior_for(batch):
 
 
 # 为指定划分创建数据加载器，并用固定种子复现打乱后的样本顺序。
-def loader_for(cfg, bundle, split, shuffle=False):
-    dataset = SfancDataset(cfg, bundle, split)
+def loader_for(cfg, bundle, split, shuffle=False, *, supervised=False):
+    # 由调用者显式选择监督视图；默认声学评估始终保留完整划分。
+    dataset = SfancDataset(cfg, bundle, split, supervised=supervised)
     generator = torch.Generator().manual_seed(cfg["seed"])
     return DataLoader(dataset, batch_size=cfg["training"]["batch_size"], shuffle=shuffle,
                       num_workers=cfg["training"]["num_workers"], generator=generator)
@@ -177,10 +188,28 @@ def load_model(cfg, checkpoint_file=None, *, allow_cross_path=False):
         raise ValueError("Cross-path configuration must explicitly allow a bank change.")
     cross_checkpoint = cfg.get("cross_path_checkpoint") if allow_cross_path else None
     checkpoint = load_torch(checkpoint_file or cross_checkpoint or cfg["checkpoint_file"])
-    if checkpoint.get("format_version") != 6:
-        raise ValueError("Expected a format-6 checkpoint trained with the weighted ANC residual objective.")
-    bundle = _load_bundle_for_checkpoint(cfg, checkpoint) if allow_cross_path else verified_bundle(cfg)
+    version = checkpoint.get("format_version")
+    if version not in (6, 7):
+        raise ValueError("Expected a format-6 acoustic or format-7 supervised checkpoint.")
+    required_version = cross_path_cfg.get("required_checkpoint_format")
+    if allow_cross_path and required_version is not None and required_version != version:
+        raise ValueError("Checkpoint format differs from cross_path.required_checkpoint_format.")
     saved = checkpoint["config"]
+    expected_objective = "filter_l2" if version == 7 else "weighted_residual_mse"
+    if (saved["training"].get("objective", "weighted_residual_mse") != expected_objective
+            or cfg["training"].get("objective", "weighted_residual_mse") != expected_objective):
+        raise ValueError("Configured training objective differs from checkpoint format/objective.")
+    normalizer = checkpoint.get("feature_normalizer")
+    if (version == 7 and saved["features"].get("input_mode", "log_spectrum") == "log_spectrum"
+            and normalizer is None):
+        raise ValueError("Supervised spectrum checkpoint requires its training normalizer.")
+    # 监督模型推理只恢复网络、先验和训练归一化统计，不访问教师标签。
+    if allow_cross_path:
+        bundle = _load_bundle_for_checkpoint(cfg, checkpoint)
+    elif version == 7:
+        bundle = load_training_bundle(cfg, normalizer_override=normalizer)
+    else:
+        bundle = verified_bundle(cfg)
     keys = ("model", "features", "dataset", "sample_rate", "filter_length")
     if any(saved.get(key) != cfg.get(key) for key in keys):
         raise ValueError("SFANC model, features, sample rate or filter length differs from training checkpoint.")
@@ -341,7 +370,10 @@ def save_evaluation(cfg, rows, split, prefix, checkpoint, evaluation_metadata=No
         "checkpoint_bank_sha256": checkpoint["bank_sha256"],
         "evaluation_bank_sha256": sha256(cfg["bank_file"]),
         "forgetting_factor": _forgetting_factor(cfg),
-        "training_objective": "frame residual MSE with normalized exponential weights, newest sample weight 1 before normalization",
+        "training_objective": checkpoint.get("training_objective", "weighted ANC residual MSE"),
+        "selection_metric": checkpoint.get("selection_metric"),
+        "teacher_labels": checkpoint.get("teacher_labels"),
+        "sample_scope": "all records in the requested split; no teacher convergence filtering",
         "evaluation_protocol": "Offline same-frame observation and scoring with zero initial state and a fixed FIR per frame.",
         "reference_note": "The environment prior is independently calibrated. Broadband NR uses full-frame signal energies.",
     }

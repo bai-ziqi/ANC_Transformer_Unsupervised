@@ -1,4 +1,4 @@
-"""用可微 ANC 残差训练滤波器生成网络，按验证集加权残差 MSE 选模。"""
+"""按配置使用声学残差或教师系数 L2 训练，按对应验证损失选模。"""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,6 +9,7 @@ from experiments.common import (
     _forgetting_factor, evaluate, loader_for, losses, prior_for, save_evaluation, verified_bundle,
 )
 from models.anc_transformer import ANCTransformer
+from data.sfanc import fit_sfanc_normalizer
 from utils import common_parser, device_for, dump_json, load_config, load_torch, seed_everything, sha256
 
 
@@ -55,16 +56,31 @@ def _run_pass(cfg, model, loader, device, optimizer=None):
     return {key: value / seen for key, value in totals.items()}
 
 
-# 建立数据加载器与 AdamW，先评估初始模型，再逐轮训练并保存验证集加权残差最小的模型。
+# 建立数据加载器与 AdamW，按配置目标评估初始模型并选择验证损失最小的轮次。
 def train(cfg):
     seed_everything(cfg["seed"])
     device = device_for(cfg["training"]["device"])
     bundle = verified_bundle(cfg)
+    supervised = cfg["training"].get("objective", "weighted_residual_mse") == "filter_l2"
+    train_loader = loader_for(cfg, bundle, "train", shuffle=True, supervised=supervised)
+    validation_loader = loader_for(cfg, bundle, "validation", supervised=supervised)
+    teacher_metadata = None
+    if supervised:
+        # 谱输入只用实际参与训练的有效样本拟合统计量，完整 manifest 保持不变。
+        training_view = {**bundle["manifest"], "records": train_loader.dataset.records}
+        bundle["normalizer"] = fit_sfanc_normalizer(cfg, training_view)
+        teacher_metadata = {
+            "train": train_loader.dataset.teacher_provenance,
+            "validation": validation_loader.dataset.teacher_provenance,
+        }
+        for split, metadata in teacher_metadata.items():
+            print(f"{split}: teacher valid={metadata['valid_records']}/{metadata['total_records']}; "
+                  f"excluded={metadata['excluded_records']}", flush=True)
     model = ANCTransformer(cfg, bundle).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["training"]["learning_rate"],
                                   weight_decay=cfg["training"]["weight_decay"])
-    train_loader = loader_for(cfg, bundle, "train", shuffle=True)
-    validation_loader = loader_for(cfg, bundle, "validation")
+    metric = "filter_l2" if supervised else "weighted_residual_mse"
+    selection_metric = f"validation_{metric}"
     history = []
     destination = Path(cfg["checkpoint_file"])
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -75,16 +91,19 @@ def train(cfg):
     parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Device={device}; trainable parameters={parameters}; train episodes={len(train_loader.dataset)}", flush=True)
 
-    # 保存当前入选权重，以及复核加权损失、帧长和环境先验来源所需的信息。
-    def save_checkpoint(epoch, validation_weighted_mse):
+    # 新的监督 checkpoint 使用版本 7，记录标签来源，避免与旧声学目标混淆。
+    def save_checkpoint(epoch, validation_loss):
         payload = {
-            "format_version": 6,
+            "format_version": 7 if supervised else 6,
             "epoch": epoch,
-            "validation_loss": validation_weighted_mse,
-            "selection_metric": "validation_weighted_residual_mse",
+            "validation_loss": validation_loss,
+            "selection_metric": selection_metric,
             "selection_policy": "minimum across epochs including epoch 0; earliest epoch wins ties",
-            "training_objective": "mean over frames of sum(alpha[n] * e[n]^2) / sum(alpha[n]), "
-                                  "alpha[n] = lambda^(T-1-n), e = d - S*(W*x)",
+            "training_objective": ("mean over samples of sum over taps (w_hat - w_teacher)^2"
+                                   if supervised else
+                                   "mean over frames of sum(alpha[n] * e[n]^2) / sum(alpha[n]), "
+                                   "alpha[n] = lambda^(T-1-n), e = d - S*(W*x)"),
+            "teacher_labels": teacher_metadata,
             "forgetting_factor": factor,
             "frame_samples": frame_samples,
             "config": cfg,
@@ -100,7 +119,7 @@ def train(cfg):
         }
         torch.save(payload, destination)
 
-    # epoch 0 使用初始化权重跑完整验证集，作为后续各轮必须超过的基准。
+    # epoch 0 跑同一个验证加载器；监督模式只包含有效标签，声学模式包含全部记录。
     baseline = _run_pass(cfg, model, validation_loader, device)
     baseline_row = {
         "epoch": 0,
@@ -109,11 +128,11 @@ def train(cfg):
         **{f"validation_{key}": value for key, value in baseline.items()},
     }
     history.append(baseline_row)
-    best = baseline_row["validation_weighted_residual_mse"]
+    best = baseline_row[selection_metric]
     best_epoch = 0
     save_checkpoint(0, best)
     dump_json(Path(cfg["output_dir"]) / "training_history.json", history)
-    print(f"epoch=000 baseline val_weighted_mse={best:.6e}", flush=True)
+    print(f"epoch=000 baseline val_{metric}={best:.6e}", flush=True)
 
     for epoch in range(1, cfg["training"]["epochs"] + 1):
         row = {"epoch": epoch, "baseline": False, "optimizer_steps": len(train_loader)}
@@ -122,15 +141,14 @@ def train(cfg):
         row.update({f"train_{key}": value for key, value in train_values.items()})
         row.update({f"validation_{key}": value for key, value in validation_values.items()})
         history.append(row)
-        validation_weighted_mse = row["validation_weighted_residual_mse"]
-        if validation_weighted_mse < best:
-            best = validation_weighted_mse
+        validation_loss = row[selection_metric]
+        if validation_loss < best:
+            best = validation_loss
             best_epoch = epoch
             save_checkpoint(epoch, best)
         dump_json(Path(cfg["output_dir"]) / "training_history.json", history)
-        print(f"epoch={epoch:03d} train_weighted_mse={row['train_weighted_residual_mse']:.6e} "
-              f"val_weighted_mse={validation_weighted_mse:.6e} "
-              f"val_residual_mse={row['validation_residual_mse']:.6e}", flush=True)
+        print(f"epoch={epoch:03d} train_{metric}={row[f'train_{metric}']:.6e} "
+              f"val_{metric}={validation_loss:.6e}", flush=True)
     # 重新加载入选轮次的权重，在验证集上导出降噪量、残差和控制峰值。
     selected = load_torch(destination)
     if selected["epoch"] != best_epoch:

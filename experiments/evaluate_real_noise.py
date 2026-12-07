@@ -42,7 +42,7 @@ SAMPLE_RATE = 16_000
 # 解析 checkpoint、先验库、真实录音、环境编号、输出目录及运行设备。
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--checkpoint", required=True, help="训练得到的最佳 format-6 checkpoint。")
+    parser.add_argument("--checkpoint", required=True, help="训练得到的最佳 format-6/7 checkpoint。")
     parser.add_argument("--bank", required=True, help="与该 checkpoint 匹配的 format-3 环境先验库。")
     parser.add_argument(
         "--wav",
@@ -96,8 +96,9 @@ def load_model_bundle(
 
     checkpoint = load_torch(checkpoint_path)
     bank = load_torch(bank_path)
-    if checkpoint.get("format_version") != 6:
-        raise ValueError("本脚本要求 format-6 checkpoint（声学残余训练口径）。")
+    # 声学训练与系数监督使用相同推理网络，真噪声评估均不需要教师标签。
+    if checkpoint.get("format_version") not in (6, 7):
+        raise ValueError("本脚本要求 format-6 声学训练或 format-7 系数监督 checkpoint。")
     if checkpoint.get("frame_samples") != FRAME_SAMPLES:
         raise ValueError(
             f"checkpoint 必须在 {FRAME_SAMPLES} 点帧上训练；"

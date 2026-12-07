@@ -1,4 +1,4 @@
-"""校验可微 ANC 残差训练配置与独立环境先验的校准参数。"""
+"""校验声学/系数监督训练配置与独立环境先验的校准参数。"""
 from __future__ import annotations
 
 from numbers import Real
@@ -120,6 +120,16 @@ def validate_sfanc_config(cfg, base):
     if min(round(prior[key] * cfg["sample_rate"]) for key in ("fit_seconds", "validation_seconds")) <= cfg["filter_length"]:
         raise ValueError("Prior fit/validation signals must exceed the control FIR length.")
     training = cfg["training"]
+    # 未配置目标时保留原声学训练行为，避免改变已有实验配置与 checkpoint。
+    objective = training.get("objective", "weighted_residual_mse")
+    if objective not in ("weighted_residual_mse", "filter_l2"):
+        raise ValueError("training.objective must be weighted_residual_mse or filter_l2.")
+    if objective == "filter_l2":
+        labels = cfg.get("teacher_labels", {})
+        if not isinstance(labels, dict) or not isinstance(labels.get("directory"), str) or not labels["directory"]:
+            raise ValueError("filter_l2 requires teacher_labels.directory.")
+        # 这里只解析路径；推理不要求教师文件存在，监督加载器才检查标签完整性。
+        labels["directory"] = str((Path(base) / labels["directory"]).resolve())
     for key in ("epochs", "batch_size"):
         if not isinstance(training.get(key), int) or training[key] <= 0:
             raise ValueError(f"training.{key} must be a positive integer.")

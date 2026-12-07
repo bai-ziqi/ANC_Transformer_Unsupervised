@@ -270,9 +270,9 @@ def load_training_bundle(cfg, normalizer_override=None):
             if not np.array_equal(actual, environment[source]):
                 raise ValueError(f"Prior bank has different {source} coefficients for {environment_id}.")
     bundle["manifest"] = manifest
-    bundle["normalizer"] = fit_sfanc_normalizer(cfg, manifest, normalizer_override)
-    if bundle["normalizer"] is None and normalizer_override is not None:
-        bundle["normalizer"] = normalizer_override
+    # 恢复模型时必须使用 checkpoint 的训练统计量，不能重新拟合评估数据。
+    bundle["normalizer"] = (normalizer_override if normalizer_override is not None
+                            else fit_sfanc_normalizer(cfg, manifest))
     return bundle
 
 
@@ -281,13 +281,21 @@ class SfancDataset(Dataset):
     """一秒参考波形及其对应环境的 ANC 训练数据。"""
 
     # 选出指定划分的记录，并建立从环境标识到路径及先验张量行号的映射。
-    def __init__(self, cfg, bundle, split):
+    def __init__(self, cfg, bundle, split, *, supervised=False):
         if split not in _SPLITS:
             raise ValueError(f"Unknown SFANC split: {split}.")
         self.cfg, self.bundle = cfg, bundle
         self.records = [record for record in bundle["manifest"]["records"] if record["split"] == split]
         if not self.records:
             raise ValueError(f"No {split} records in the manifest.")
+        self.teacher_filters = None
+        self.teacher_provenance = None
+        if supervised:
+            # 局部导入避免标签生成模块与数据模块相互导入；声学评估不读取教师文件。
+            from data.supervised import aligned_teacher_labels
+
+            self.records, filters, self.teacher_provenance = aligned_teacher_labels(cfg, bundle["manifest"], split)
+            self.teacher_filters = torch.from_numpy(filters)
         self.environment_indices = {value: index for index, value in enumerate(bundle["environment_ids"])}
 
     # 当前划分的样本数按“参考帧—环境”配对计数。
@@ -301,7 +309,7 @@ class SfancDataset(Dataset):
         environment_index = self.environment_indices[record["environment_id"]]
         primary = self.bundle["primary_paths"][environment_index].double().numpy()
         disturbance = causal_numpy(reference, primary)
-        return {
+        item = {
             # 网络与 ANC 仿真使用同一帧；前者使用 float32，后者保留 float64。
             "observation": torch.tensor(reference, dtype=torch.float32),
             "reference": torch.tensor(reference, dtype=torch.float64),
@@ -313,6 +321,10 @@ class SfancDataset(Dataset):
             "environment_id": record["environment_id"],
             "context": 0,  # 从帧首开始计算整帧的声学残差。
         }
+        if self.teacher_filters is not None:
+            # 教师仅作为监督目标；prior_filter 仍是独立校准的 Wiener 先验。
+            item["teacher_filter"] = self.teacher_filters[index]
+        return item
 
 
 # 命令行入口：按配置生成数据清单；可限制各划分样本数以便先做小规模检查。

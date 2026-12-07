@@ -33,8 +33,8 @@ def load_config(path=DEFAULT_CONFIG):
                                     "model_weight_policy", "allow_bank_change"}
         if unknown:
             raise ValueError(f"Unknown cross_path settings: {sorted(unknown)}.")
-        if cross_path.get("required_checkpoint_format") not in (None, 6):
-            raise ValueError("cross_path.required_checkpoint_format must be 6.")
+        if cross_path.get("required_checkpoint_format") not in (None, 6, 7):
+            raise ValueError("cross_path.required_checkpoint_format must be 6 or 7.")
         if cross_path.get("model_weight_policy") not in (None, "strict_state_dict"):
             raise ValueError("cross_path.model_weight_policy must be strict_state_dict.")
         if cross_path.get("allow_bank_change") not in (None, True):

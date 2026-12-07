@@ -501,6 +501,12 @@ def load_fx_nlms_labels(path, *, verify_finite: bool = True) -> dict[str, np.nda
         raise ValueError("record_ids must be unique and match the final_filters row count.")
     if count != len(labels["converged_mask"]) or count != len(labels["status_codes"]):
         raise ValueError("Label status arrays must match the final_filters row count.")
+    # 布尔掩码与状态必须完全一致，避免将失败行或整数索引误当成有效标签。
+    mask, status = labels["converged_mask"], labels["status_codes"]
+    if mask.shape != (count,) or mask.dtype != np.bool_ or status.shape != (count,):
+        raise ValueError("Label mask must be boolean and status arrays must be one-dimensional.")
+    if not np.isin(status, [0, 1, 2, 3]).all() or not np.array_equal(mask, status == _STATUS_CONVERGED):
+        raise ValueError("Label convergence mask and status codes disagree.")
     if taps <= 0:
         raise ValueError("final_filters must contain at least one tap.")
     if verify_finite and not np.isfinite(labels["final_filters"][labels["converged_mask"]]).all():
