@@ -76,3 +76,38 @@ NPZ 行顺序可以不同，实际按 `record_id` 关联，避免错配监督目
 ```bash
 python -m pytest tests/test_supervised.py tests/test_fx_nlms_labels.py tests/test_sfanc.py -q
 ```
+
+## 独立复核教师标签是否有效降噪
+
+先检查测试集中的有效教师，使用实际保存的 `final_filters`，从零状态处理原始一秒，
+不重新运行 FxNLMS、不重复拼接、不改变标签接受规则，也不需要网络 checkpoint 或先验库。
+声学路径仍需可读取且与生成标签时一致。脚本读取监督配置中的 `teacher_labels.directory`。
+
+```bash
+python -m experiments.evaluate_fx_nlms_labels --config config.sfanc.supervised.yaml --splits test
+```
+
+若要检查全部划分：
+
+```bash
+python -m experiments.evaluate_fx_nlms_labels --config config.sfanc.supervised.yaml --splits train validation test
+```
+
+默认评估所选划分的全部有效标签，`--limit 100` 可用于等间距抽样检查。
+评估在 CPU 上执行，不需要指定 CUDA。每 100 条打印进度。
+默认输出至 `output_dir/teacher_evaluation_时间戳/`，包含各划分的 `*_episodes.csv`
+及一个 `summary.json`。可以使用 `--output-dir` 指定尚不存在的目录，已有目录拒绝覆盖。
+
+原始一秒全段计算：`d=P*x`、`u=w*x`、`e=d-S*u`；NR 使用与模型离线测试相同的
+整段能量比和数值稳定项。NR 大于零表示总能量降低，小于零表示总能量放大。
+报告包含平均、中位数、P10、最差 NR、NR 大于零和至少 10/20 dB 的样本数量及比例，
+并保留最差 20 条可评分样本。10/20 dB 只是统计阈值，不是新增的标签有效性要求。
+
+教师未收敛行不参与复核，但报告其排除数量。可评分样本均值/分位数以 `scored_records`
+为分母；达标比例以 `evaluated_records` 为分母，包含已选择但数值异常或扰动能量极低的行。
+这类异常记录在 `status_counts` 中单列，不计为降噪成功，CSV 中保留记录标识。
+缺失文件、来源变化等错误会中止评估，不能把来源错误当作降噪失败。
+
+若对比网络与教师，需按 sample_id 和 environment_id 匹配相同的有效标签子集，
+不能直接把教师子集均值与此前完整测试集的网络均值视为严格配对比较。
+这项结果检查教师在离线原始一秒上的可用性，不能证明真实噪声流式回放同样有效。
