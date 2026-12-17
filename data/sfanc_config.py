@@ -120,6 +120,12 @@ def validate_sfanc_config(cfg, base):
     if min(round(prior[key] * cfg["sample_rate"]) for key in ("fit_seconds", "validation_seconds")) <= cfg["filter_length"]:
         raise ValueError("Prior fit/validation signals must exceed the control FIR length.")
     training = cfg["training"]
+    observation_snr = training.get("observation_noise_snr_db")
+    if observation_snr is not None:
+        if (isinstance(observation_snr, bool) or not isinstance(observation_snr, Real)
+                or not np.isfinite(observation_snr)):
+            raise ValueError("training.observation_noise_snr_db must be a finite number or null.")
+        training["observation_noise_snr_db"] = float(observation_snr)
     # 未配置目标时保留原声学训练行为，避免改变已有实验配置与 checkpoint。
     objective = training.get("objective", "weighted_residual_mse")
     if objective not in ("weighted_residual_mse", "filter_l2"):

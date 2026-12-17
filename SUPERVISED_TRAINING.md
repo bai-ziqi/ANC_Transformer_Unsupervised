@@ -52,6 +52,27 @@ python -m experiments.test --config config.sfanc.supervised.yaml
 推理和声学评估不需要教师文件存在。谱输入模型恢复 checkpoint 的训练归一化统计量。
 当前声学测试不额外输出测试集系数误差。
 
+## 训练期 10 dB 观测增强
+
+`config.sfanc.supervised1024.awgn10.yaml` 使用 1024 通道网络，在每个训练 batch 中，
+为每条网络观测重新生成高斯噪声，按该条波形的实测功率缩放到 10 dB SNR。
+教师系数、FIR 控制参考和主路径扰动使用原始信号。验证与标准测试按原始观测评分。
+该实验衡量训练期观测增强对滤波器预测的影响。
+训练曲线记录增强观测下的系数损失，验证曲线记录原始观测下的系数损失。
+
+此配置对齐服务器已完成基线的 45 轮、batch 32、学习率 0.0001 和 dropout 0.1。
+先验库、manifest 和现有教师标签可直接复用。训练从初始化权重开始，输出保存到
+`results/sfanc_path1_supervised_waveconv1024_awgn10/`，checkpoint 保存到
+`checkpoints/sfanc_path1_supervised_waveconv1024_awgn10_best.pt`。
+
+```bash
+python -m experiments.train --config config.sfanc.supervised1024.awgn10.yaml
+python -m experiments.compare --config config.sfanc.supervised1024.awgn10.yaml --split test
+```
+
+增强使用独立的随机数生成器，并在 checkpoint 与评估 JSON 中记录
+`training_observation_augmentation`。`training.observation_noise_snr_db` 留空或省略时关闭增强。
+
 ## 参数与兼容性
 
 新增监督配置暂沿用 waveconv128 的 AdamW 参数：学习率 `0.0005`、batch 128、

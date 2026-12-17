@@ -10,6 +10,7 @@ from experiments.common import (
 )
 from models.anc_transformer import ANCTransformer
 from data.sfanc import fit_sfanc_normalizer
+from data.preprocess import add_gaussian_observation_noise
 from utils import common_parser, device_for, dump_json, load_config, load_torch, seed_everything, sha256
 
 
@@ -30,15 +31,20 @@ def _same_normalizer(left, right):
 
 
 # 遍历一次数据集：每个训练 batch 更新一次网络参数，验证时仅前向，并按实际帧数汇总指标。
-def _run_pass(cfg, model, loader, device, optimizer=None):
+def _run_pass(cfg, model, loader, device, optimizer=None, *, observation_generator=None):
     training = optimizer is not None
     model.train(training)
     totals = {}
     seen = 0
+    snr_db = cfg["training"].get("observation_noise_snr_db")
     with torch.set_grad_enabled(training):
         for batch in loader:
             prior_filter = prior_for(batch)
-            prediction = model(batch["observation"].to(device), prior_filter=prior_filter)
+            observation = batch["observation"].to(device)
+            if training and snr_db is not None:
+                observation = add_gaussian_observation_noise(
+                    observation, snr_db, generator=observation_generator)
+            prediction = model(observation, prior_filter=prior_filter)
             objective = losses(prediction, cfg, batch)
             if not torch.isfinite(objective["loss"]):
                 raise ValueError("Nonfinite training/validation loss.")
@@ -79,6 +85,21 @@ def train(cfg):
     model = ANCTransformer(cfg, bundle).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg["training"]["learning_rate"],
                                   weight_decay=cfg["training"]["weight_decay"])
+    observation_generator = None
+    observation_augmentation = None
+    observation_snr = cfg["training"].get("observation_noise_snr_db")
+    if observation_snr is not None:
+        # 独立随机流跨 epoch 持续推进，避免加噪消耗模型 Dropout 的随机流。
+        observation_generator = torch.Generator(device=device).manual_seed(cfg["seed"])
+        observation_augmentation = {
+            "distribution": "Gaussian",
+            "snr_db": float(observation_snr),
+            "apply_to": "network observation during optimizer passes",
+            "power_scaling": "measured independently for each waveform",
+            "resampling": "every training batch",
+            "seed": cfg["seed"],
+        }
+        print(f"Training observation augmentation=Gaussian SNR {observation_snr:g} dB", flush=True)
     metric = "filter_l2" if supervised else "weighted_residual_mse"
     selection_metric = f"validation_{metric}"
     history = []
@@ -104,6 +125,7 @@ def train(cfg):
                                    "mean over frames of sum(alpha[n] * e[n]^2) / sum(alpha[n]), "
                                    "alpha[n] = lambda^(T-1-n), e = d - S*(W*x)"),
             "teacher_labels": teacher_metadata,
+            "training_observation_augmentation": observation_augmentation,
             "forgetting_factor": factor,
             "frame_samples": frame_samples,
             "config": cfg,
@@ -136,7 +158,8 @@ def train(cfg):
 
     for epoch in range(1, cfg["training"]["epochs"] + 1):
         row = {"epoch": epoch, "baseline": False, "optimizer_steps": len(train_loader)}
-        train_values = _run_pass(cfg, model, train_loader, device, optimizer)
+        train_values = _run_pass(cfg, model, train_loader, device, optimizer,
+                                 observation_generator=observation_generator)
         validation_values = _run_pass(cfg, model, validation_loader, device)
         row.update({f"train_{key}": value for key, value in train_values.items()})
         row.update({f"validation_{key}": value for key, value in validation_values.items()})

@@ -373,6 +373,7 @@ def save_evaluation(cfg, rows, split, prefix, checkpoint, evaluation_metadata=No
         "training_objective": checkpoint.get("training_objective", "weighted ANC residual MSE"),
         "selection_metric": checkpoint.get("selection_metric"),
         "teacher_labels": checkpoint.get("teacher_labels"),
+        "training_observation_augmentation": checkpoint.get("training_observation_augmentation"),
         "sample_scope": "all records in the requested split; no teacher convergence filtering",
         "evaluation_protocol": "Offline same-frame observation and scoring with zero initial state and a fixed FIR per frame.",
         "reference_note": "The environment prior is independently calibrated. Broadband NR uses full-frame signal energies.",

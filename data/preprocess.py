@@ -1,9 +1,33 @@
 """Reference-only log-PSD features; statistics are estimated on TRAIN alone."""
 from __future__ import annotations
 
+import math
+from numbers import Real
+
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+
+def add_gaussian_observation_noise(observation, snr_db, *, generator=None):
+    """为 [B,N] 网络观测独立生成高斯噪声，按每帧实测功率缩放到指定 SNR。"""
+    if (not isinstance(observation, torch.Tensor) or observation.ndim != 2
+            or min(observation.shape) <= 0 or not torch.is_floating_point(observation)):
+        raise ValueError("Observation noise requires a nonempty floating-point [B,N] tensor.")
+    if isinstance(snr_db, bool) or not isinstance(snr_db, Real) or not math.isfinite(snr_db):
+        raise ValueError("observation_noise_snr_db must be a finite number or null.")
+    if not torch.isfinite(observation).all():
+        raise ValueError("Observation must be finite before adding noise.")
+    # float64 保留低幅值波形的功率精度。返回值采用网络观测原有的数据类型。
+    clean = observation.double()
+    noise = torch.randn(clean.shape, dtype=clean.dtype, device=clean.device, generator=generator)
+    signal_rms = clean.square().mean(-1, keepdim=True).sqrt()
+    noise_rms = noise.square().mean(-1, keepdim=True).sqrt().clamp_min(torch.finfo(clean.dtype).tiny)
+    amplitude_ratio = torch.pow(clean.new_tensor(10.0), -float(snr_db) / 20)
+    augmented = (clean + noise * (signal_rms / noise_rms) * amplitude_ratio).to(observation.dtype)
+    if not torch.isfinite(augmented).all():
+        raise ValueError("Requested observation noise exceeds the supported numeric range.")
+    return augmented
 
 
 class LogSpectrum(nn.Module):
